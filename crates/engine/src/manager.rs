@@ -175,13 +175,11 @@ impl Engine {
             return Err(Error::message("only http and https URLs are supported"));
         }
 
-        let mut probe_headers = spec.headers.clone();
-        if let Some(cookies) = &spec.cookies {
-            probe_headers.insert("Cookie".to_string(), cookies.clone());
-        }
-        if let Some(referrer) = &spec.referrer {
-            probe_headers.insert("Referer".to_string(), referrer.clone());
-        }
+        let probe_headers = merge_effective_headers(
+            &spec.headers,
+            spec.cookies.as_deref(),
+            spec.referrer.as_deref(),
+        );
 
         let probe = download::probe(&self.inner.client, url, &probe_headers).await?;
         let suggested = download::suggested_name(
@@ -192,13 +190,8 @@ impl Engine {
         );
 
         if let Some(ct) = &probe.content_type {
-            let ct_lower = ct.to_ascii_lowercase();
-            if (ct_lower.starts_with("text/html") || ct_lower.starts_with("application/xhtml+xml"))
-                && download::is_media_filename(&suggested)
-            {
-                return Err(Error::Server(
-                    "remote server returned an HTML webpage (text/html) instead of media content. For streaming or embedded video, please use the NextDM Video Extractor.".into(),
-                ));
+            if let Some(error) = download::html_response_error(ct, &suggested) {
+                return Err(error);
             }
         }
 
@@ -462,13 +455,22 @@ impl Engine {
     }
 
     pub async fn probe_url(&self, url: &str) -> Result<crate::types::ProbeResult> {
+        let headers = BTreeMap::new();
+        self.probe_url_with_headers(url, &headers).await
+    }
+
+    pub async fn probe_url_with_headers(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<crate::types::ProbeResult> {
         let url = url.trim();
         let parsed = url::Url::parse(url)?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(Error::message("only http and https URLs are supported"));
         }
-        let headers = std::collections::BTreeMap::new();
-        let probe = download::probe(&self.inner.client, url, &headers).await?;
+        let sanitized_headers = download::sanitize_headers(headers);
+        let probe = download::probe(&self.inner.client, url, &sanitized_headers).await?;
         let suggested = download::suggested_name(
             None,
             probe.disposition.as_deref(),
@@ -612,6 +614,75 @@ impl Engine {
 
     pub fn set_setting(&self, key: &str, value: serde_json::Value) -> Result<()> {
         self.inner.store.set_setting(key, &value)
+    }
+
+    /// Import settings atomically, applying runtime settings only after the
+    /// complete backup has been validated and persisted.
+    pub fn import_settings(&self, mut settings: BTreeMap<String, serde_json::Value>) -> Result<()> {
+        let default_dir = match settings.get("default_dir") {
+            Some(value) => {
+                let value = value.as_str().ok_or_else(|| {
+                    Error::message("invalid settings backup: default_dir must be a string")
+                })?;
+                let directory = PathBuf::from(value);
+                if directory.as_os_str().is_empty() {
+                    return Err(Error::InvalidDirectory(directory));
+                }
+                Some(directory)
+            }
+            None => None,
+        };
+
+        let speed_limit = match settings.get("speed_limit") {
+            Some(value) => {
+                let limit = value.as_u64().ok_or_else(|| {
+                    Error::message(
+                        "invalid settings backup: speed_limit must be a non-negative integer",
+                    )
+                })?;
+                settings.insert("speed_limit".to_string(), serde_json::json!(limit));
+                Some((limit > 0).then_some(limit))
+            }
+            None => None,
+        };
+
+        let max_connections = match settings.get("max_connections") {
+            Some(value) => {
+                let connections = value.as_u64().ok_or_else(|| {
+                    Error::message(
+                        "invalid settings backup: max_connections must be a non-negative integer",
+                    )
+                })?;
+                let connections = usize::try_from(connections)
+                    .unwrap_or(usize::MAX)
+                    .clamp(1, 32);
+                settings.insert(
+                    "max_connections".to_string(),
+                    serde_json::json!(connections),
+                );
+                Some(connections)
+            }
+            None => None,
+        };
+
+        if let Some(directory) = &default_dir {
+            std::fs::create_dir_all(directory)?;
+        }
+        self.inner.store.set_settings_batch(&settings)?;
+
+        if let Some(directory) = default_dir {
+            *self.inner.default_dir.lock() = directory;
+        }
+        if let Some(limit) = speed_limit {
+            self.inner.limiter.set_rate(limit);
+        }
+        if let Some(connections) = max_connections {
+            self.inner
+                .max_connections
+                .store(connections, Ordering::Relaxed);
+        }
+
+        Ok(())
     }
 
     /// Register a file that was produced by an external helper (for example
@@ -917,6 +988,7 @@ async fn run_download(inner: Arc<Inner>, id: Uuid) -> Result<()> {
     if keep_existing {
         // Recompute counters from persisted segments in case they drifted.
         record.downloaded = record.segments.iter().map(|segment| segment.written).sum();
+        record.final_url = Some(probe.final_url.clone());
     } else {
         record.final_url = Some(probe.final_url.clone());
         record.total_size = total_size;
@@ -987,11 +1059,22 @@ async fn run_download(inner: Arc<Inner>, id: Uuid) -> Result<()> {
     let max_connections = record
         .max_connections
         .unwrap_or_else(|| inner.max_connections.load(Ordering::Relaxed));
+    let fell_back = AtomicBool::new(false);
+    let transfer_url = record
+        .final_url
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&record.url);
+    let mut transfer_headers = headers;
+    if !is_same_host_without_downgrade(&record.url, transfer_url) {
+        transfer_headers.remove("cookie");
+        transfer_headers.remove("authorization");
+    }
     let outcome = {
         let context = TransferContext {
             client: &inner.client,
-            url: &record.url,
-            headers: &headers,
+            url: transfer_url,
+            headers: &transfer_headers,
             resumable: record.resumable,
             temp_path: &record.temp_path,
             limiter: &inner.limiter,
@@ -1000,7 +1083,7 @@ async fn run_download(inner: Arc<Inner>, id: Uuid) -> Result<()> {
             downloaded: &control.downloaded,
             segments: &segments,
         };
-        download::run_segments(&context, max_connections).await
+        download::run_segments_tracking_fallback(&context, max_connections, &fell_back).await
     };
 
     done.store(true, Ordering::SeqCst);
@@ -1010,6 +1093,9 @@ async fn run_download(inner: Arc<Inner>, id: Uuid) -> Result<()> {
         return Ok(());
     }
 
+    if fell_back.load(Ordering::Relaxed) {
+        record.resumable = false;
+    }
     record.segments = segments.lock().clone();
     record.downloaded = control.downloaded.load(Ordering::SeqCst);
 
@@ -1039,15 +1125,41 @@ async fn run_download(inner: Arc<Inner>, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn effective_headers(record: &DownloadRecord) -> BTreeMap<String, String> {
-    let mut headers = record.headers.clone();
-    if let Some(cookies) = &record.cookies {
-        headers.insert("Cookie".to_string(), cookies.clone());
+fn merge_effective_headers(
+    base: &BTreeMap<String, String>,
+    cookies: Option<&str>,
+    referrer: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut headers = download::sanitize_headers(base);
+    if let Some(cookies) = cookies.filter(|v| !v.trim().is_empty()) {
+        if reqwest::header::HeaderValue::from_str(cookies).is_ok() {
+            headers.insert("cookie".to_string(), cookies.to_string());
+        }
     }
-    if let Some(referrer) = &record.referrer {
-        headers.insert("Referer".to_string(), referrer.clone());
+    if let Some(referrer) = referrer.filter(|v| !v.trim().is_empty()) {
+        if reqwest::header::HeaderValue::from_str(referrer).is_ok() {
+            headers.insert("referer".to_string(), referrer.to_string());
+        }
     }
     headers
+}
+
+fn effective_headers(record: &DownloadRecord) -> BTreeMap<String, String> {
+    merge_effective_headers(
+        &record.headers,
+        record.cookies.as_deref(),
+        record.referrer.as_deref(),
+    )
+}
+
+fn is_same_host_without_downgrade(original: &str, target: &str) -> bool {
+    let (Ok(orig), Ok(tgt)) = (url::Url::parse(original), url::Url::parse(target)) else {
+        return false;
+    };
+    if orig.scheme().eq_ignore_ascii_case("https") && tgt.scheme().eq_ignore_ascii_case("http") {
+        return false;
+    }
+    orig.host_str() == tgt.host_str() && orig.port_or_known_default() == tgt.port_or_known_default()
 }
 
 fn validators_match(record: &DownloadRecord, probe: &download::Probe) -> bool {
@@ -1055,7 +1167,8 @@ fn validators_match(record: &DownloadRecord, probe: &download::Probe) -> bool {
         (Some(stored), Some(remote)) => stored == remote,
         (None, None) => match (&record.last_modified, &probe.last_modified) {
             (Some(stored), Some(remote)) => stored == remote,
-            _ => true,
+            (None, None) => true,
+            _ => false,
         },
         _ => false,
     }
@@ -1192,5 +1305,125 @@ async fn progress_loop(
                 warn!(%id, %error, "failed to persist download progress");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_record(etag: Option<&str>, last_modified: Option<&str>) -> DownloadRecord {
+        let now = Utc::now();
+        DownloadRecord {
+            id: Uuid::new_v4(),
+            url: "https://example.com/file.bin".to_string(),
+            final_url: None,
+            file_name: "file.bin".to_string(),
+            directory: PathBuf::from("/tmp"),
+            temp_path: PathBuf::from("/tmp/file.bin.nextdm"),
+            total_size: Some(1024),
+            downloaded: 0,
+            status: DownloadStatus::Queued,
+            resumable: true,
+            media: false,
+            etag: etag.map(ToOwned::to_owned),
+            last_modified: last_modified.map(ToOwned::to_owned),
+            content_type: None,
+            category: "other".to_string(),
+            error: None,
+            segments: Vec::new(),
+            headers: BTreeMap::new(),
+            cookies: None,
+            referrer: None,
+            queue_id: None,
+            priority: 3,
+            max_connections: Some(4),
+            created_at: now,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn effective_headers_deduplicate_and_prefer_spec_fields() {
+        let base = BTreeMap::from([
+            ("cookie".to_string(), "stale=1".to_string()),
+            ("Cookie".to_string(), "older=1".to_string()),
+            ("referer".to_string(), "https://stale.example".to_string()),
+            ("Host".to_string(), "spoofed.example".to_string()),
+            ("Range".to_string(), "bytes=0-1".to_string()),
+            ("If-Range".to_string(), "\"v1\"".to_string()),
+            ("Authorization".to_string(), "Bearer ok".to_string()),
+        ]);
+
+        let merged =
+            merge_effective_headers(&base, Some("fresh=1"), Some("https://fresh.example/ref"));
+
+        assert_eq!(merged.get("cookie").map(String::as_str), Some("fresh=1"));
+        assert_eq!(
+            merged.get("referer").map(String::as_str),
+            Some("https://fresh.example/ref")
+        );
+        assert_eq!(
+            merged.get("authorization").map(String::as_str),
+            Some("Bearer ok")
+        );
+        assert!(!merged.contains_key("host"));
+        assert!(!merged.contains_key("range"));
+        assert!(!merged.contains_key("if-range"));
+        assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn cross_host_and_downgrade_detection() {
+        assert!(is_same_host_without_downgrade(
+            "https://example.com/a",
+            "https://example.com/b"
+        ));
+        assert!(!is_same_host_without_downgrade(
+            "https://example.com/a",
+            "https://cdn.example.com/b"
+        ));
+        assert!(!is_same_host_without_downgrade(
+            "https://example.com/a",
+            "http://example.com/b"
+        ));
+        assert!(!is_same_host_without_downgrade(
+            "http://127.0.0.1:8000/a",
+            "http://127.0.0.1:8001/b"
+        ));
+    }
+
+    #[test]
+    fn validators_match_checks_last_modified_symmetry() {
+        let probe = |etag: Option<&str>, lm: Option<&str>| download::Probe {
+            etag: etag.map(ToOwned::to_owned),
+            last_modified: lm.map(ToOwned::to_owned),
+            ..Default::default()
+        };
+
+        assert!(validators_match(
+            &test_record(Some("\"v1\""), None),
+            &probe(Some("\"v1\""), None)
+        ));
+        assert!(!validators_match(
+            &test_record(Some("\"v1\""), None),
+            &probe(None, None)
+        ));
+        assert!(validators_match(
+            &test_record(None, None),
+            &probe(None, None)
+        ));
+        assert!(validators_match(
+            &test_record(None, Some("Mon, 01 Jan 2024 00:00:00 GMT")),
+            &probe(None, Some("Mon, 01 Jan 2024 00:00:00 GMT"))
+        ));
+        assert!(!validators_match(
+            &test_record(None, Some("Mon, 01 Jan 2024 00:00:00 GMT")),
+            &probe(None, None)
+        ));
+        assert!(!validators_match(
+            &test_record(None, None),
+            &probe(None, Some("Mon, 01 Jan 2024 00:00:00 GMT"))
+        ));
     }
 }

@@ -1,7 +1,8 @@
 /**
  * NextDM In-Browser Floating Video & Media Grabber
- * Detects playing video / media elements on YouTube, Facebook, and web pages,
- * rendering a floating "Download Video" button over the player.
+ * Detects playing video / media elements (including Shadow DOM & Bilibili
+ * <bwp-video> players and embedded iframes) and renders a floating download
+ * button over the player.
  */
 
 (function () {
@@ -9,22 +10,78 @@
   window.__nextdm_grabber_loaded__ = true;
 
   const BADGE_CLASS = "nextdm-video-badge";
-  let currentBadgeStyle = "full"; // "full" or "icon"
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const KNOWN_MEDIA_HOSTS = [
+    "youtube.com",
+    "youtube-nocookie.com",
+    "youtu.be",
+    "facebook.com",
+    "fb.watch",
+    "instagram.com",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "reddit.com",
+    "v.redd.it",
+    "redd.it",
+    "vimeo.com",
+    "dailymotion.com",
+    "dai.ly",
+    "twitch.tv",
+    "kick.com",
+    "bilibili.com",
+    "b23.tv",
+    "bilibili.tv",
+    "odysee.com",
+    "streamable.com",
+    "soundcloud.com",
+    "rumble.com",
+    "streamtape.com",
+    "wistia.com",
+    "wistia.net",
+    "loom.com",
+    "bitchute.com",
+    "jwplatform.com",
+    "kaltura.com",
+    "vk.com",
+    "ok.ru",
+  ];
 
-  chrome.storage.local.get({ badgeStyle: "full" }, (res) => {
-    currentBadgeStyle = res.badgeStyle || "full";
+  const attachedVideos = new WeakSet();
+  const observedRoots = new WeakSet();
+  const allBadges = new Set();
+
+  let currentBadgeStyle = "compact"; // "compact" / "icon" or "full"
+  let resetTimers = new WeakMap();
+
+  chrome.storage.local.get({ badgeStyle: "compact" }, (res) => {
+    if (!chrome.runtime.lastError && res && res.badgeStyle) {
+      currentBadgeStyle = res.badgeStyle;
+    }
     updateAllBadges();
   });
 
-  chrome.storage.onChanged.addListener((changes) => {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName && areaName !== "local") return;
     if (changes.badgeStyle) {
-      currentBadgeStyle = changes.badgeStyle.newValue || "full";
+      currentBadgeStyle = changes.badgeStyle.newValue || "compact";
       updateAllBadges();
     }
   });
 
+  function hostMatches(hostname, domain) {
+    if (!hostname || !domain) return false;
+    const h = hostname.toLowerCase().replace(/\.+$/, "");
+    const d = domain.toLowerCase().replace(/\.+$/, "");
+    return h === d || h.endsWith("." + d);
+  }
+
+  function isCompactStyle() {
+    return currentBadgeStyle === "icon" || currentBadgeStyle === "compact";
+  }
+
   function updateBadgeStyle(badge) {
-    if (currentBadgeStyle === "icon" || currentBadgeStyle === "compact") {
+    if (isCompactStyle()) {
       badge.classList.add("nextdm-badge-icon-only");
       badge.classList.remove("nextdm-badge-full");
       badge.title = "Download Video with NextDM (Click to download, Right-click to switch style)";
@@ -36,47 +93,106 @@
   }
 
   function updateAllBadges() {
-    document.querySelectorAll(`.${BADGE_CLASS}`).forEach(updateBadgeStyle);
+    for (const badge of allBadges) {
+      if (!badge.isConnected) {
+        allBadges.delete(badge);
+        continue;
+      }
+      updateBadgeStyle(badge);
+    }
+  }
+
+  function toggleBadgeStyle() {
+    const nextStyle = isCompactStyle() ? "full" : "compact";
+    currentBadgeStyle = nextStyle;
+    updateAllBadges();
+    try {
+      chrome.storage.local.set({
+        badgeStyle: nextStyle,
+        badgeStyleUserOverride: true,
+      });
+    } catch (_) {
+      /* ignore invalidated context */
+    }
+  }
+
+  function createSvgIcon(viewBox, pathD, opts) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", viewBox);
+    if (opts && opts.width) svg.setAttribute("width", String(opts.width));
+    if (opts && opts.height) svg.setAttribute("height", String(opts.height));
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", pathD);
+    if (opts && opts.fill) path.setAttribute("fill", opts.fill);
+    if (opts && opts.stroke) path.setAttribute("stroke", opts.stroke);
+    if (opts && opts.strokeWidth) path.setAttribute("stroke-width", String(opts.strokeWidth));
+    if (opts && opts.strokeLinecap) path.setAttribute("stroke-linecap", opts.strokeLinecap);
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function setBadgeFeedback(badge, textSpan, text, stateClass, delayMs) {
+    const prev = resetTimers.get(badge);
+    if (prev) clearTimeout(prev);
+    badge.classList.remove("nextdm-video-badge-active", "nextdm-video-badge-error");
+    if (stateClass) badge.classList.add(stateClass);
+    if (textSpan) textSpan.textContent = text;
+    if (delayMs > 0) {
+      const timer = setTimeout(() => {
+        badge.classList.remove("nextdm-video-badge-active", "nextdm-video-badge-error");
+        if (textSpan) textSpan.textContent = "Download Video";
+        resetTimers.delete(badge);
+      }, delayMs);
+      resetTimers.set(badge, timer);
+    }
   }
 
   function createBadge(targetVideo) {
     const badge = document.createElement("div");
     badge.className = BADGE_CLASS;
     updateBadgeStyle(badge);
+    allBadges.add(badge);
 
-    badge.innerHTML = `
-      <div class="nextdm-badge-icon">
-        <svg viewBox="0 0 24 24">
-          <path d="M12 3v13m-4-4 4 4 4-4M4 20h16" />
-        </svg>
-      </div>
-      <span class="nextdm-badge-text">Download Video</span>
-      <button type="button" class="nextdm-badge-toggle" title="Switch between Full panel and Icon-only mini grabber">
-        <svg viewBox="0 0 16 16" width="10" height="10">
-          <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>
-      </button>
-    `;
+    const iconWrap = document.createElement("div");
+    iconWrap.className = "nextdm-badge-icon";
+    iconWrap.appendChild(createSvgIcon("0 0 24 24", "M12 3v13m-4-4 4 4 4-4M4 20h16"));
 
-    // Right-click on badge toggles between Full and Icon-Only!
+    const textSpan = document.createElement("span");
+    textSpan.className = "nextdm-badge-text";
+    textSpan.textContent = "Download Video";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "nextdm-badge-toggle";
+    toggleBtn.title = "Switch between Full panel and Icon-only mini grabber";
+    toggleBtn.appendChild(
+      createSvgIcon("0 0 16 16", "M4 6l4 4 4-4", {
+        width: 10,
+        height: 10,
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 2,
+        strokeLinecap: "round",
+      }),
+    );
+
+    badge.appendChild(iconWrap);
+    badge.appendChild(textSpan);
+    badge.appendChild(toggleBtn);
+
     badge.addEventListener("contextmenu", (e) => {
       e.stopPropagation();
       e.preventDefault();
-      const nextStyle = currentBadgeStyle === "icon" ? "full" : "icon";
-      chrome.storage.local.set({ badgeStyle: nextStyle });
+      toggleBadgeStyle();
     });
 
-    const toggleBtn = badge.querySelector(".nextdm-badge-toggle");
-    if (toggleBtn) {
-      toggleBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        e.preventDefault();
-        const nextStyle = currentBadgeStyle === "icon" ? "full" : "icon";
-        chrome.storage.local.set({ badgeStyle: nextStyle });
-      });
-    }
+    toggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      toggleBadgeStyle();
+    });
 
-    // Make badge draggable so user can move it anywhere on player
+    // Make badge draggable so user can move it anywhere on the player
     let isDragging = false;
     let dragStartX = 0;
     let dragStartY = 0;
@@ -85,7 +201,7 @@
     let hasMoved = false;
 
     badge.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || e.target === toggleBtn || toggleBtn.contains(e.target)) return;
       isDragging = true;
       hasMoved = false;
       dragStartX = e.clientX;
@@ -126,47 +242,82 @@
       e.stopPropagation();
       e.preventDefault();
 
-      badge.classList.add("nextdm-video-badge-active");
-      const textSpan = badge.querySelector(".nextdm-badge-text");
-      if (textSpan) textSpan.textContent = "Opening NextDM...";
+      setBadgeFeedback(badge, textSpan, "Opening NextDM...", "nextdm-video-badge-active", 0);
 
-      // Determine best media target using deep inspection
       const pageUrl = window.location.href;
       const targetUrl = resolveVideoMediaTarget(targetVideo);
+      let isTopFrame = true;
+      try {
+        isTopFrame = window === window.top;
+      } catch (_) {
+        isTopFrame = false;
+      }
 
-      chrome.runtime.sendMessage({
-        type: "nextdm_grab_media",
-        url: targetUrl,
-        pageUrl: pageUrl,
-        title: document.title,
-      });
-
-      setTimeout(() => {
-        badge.classList.remove("nextdm-video-badge-active");
-        if (textSpan) textSpan.textContent = "Download Video";
-      }, 3000);
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "nextdm_grab_media",
+            url: targetUrl,
+            pageUrl,
+            frameReferrer: document.referrer || null,
+            isTopFrame,
+            title: document.title,
+          },
+          (response) => {
+            if (chrome.runtime.lastError || !response || !response.ok) {
+              const reason =
+                (response && response.error) ||
+                (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+                "Failed — Retry";
+              badge.title = reason;
+              setBadgeFeedback(badge, textSpan, "Failed — Retry", "nextdm-video-badge-error", 3500);
+              return;
+            }
+            updateBadgeStyle(badge);
+            setBadgeFeedback(badge, textSpan, "Sent to NextDM ✓", "nextdm-video-badge-active", 2200);
+          },
+        );
+      } catch (_) {
+        setBadgeFeedback(badge, textSpan, "Failed — Retry", "nextdm-video-badge-error", 3500);
+      }
     });
 
     return badge;
   }
 
+  function closestAcrossShadows(el, selector) {
+    let curr = el;
+    while (curr) {
+      if (curr.closest) {
+        const hit = curr.closest(selector);
+        if (hit) return hit;
+      }
+      const root = curr.getRootNode ? curr.getRootNode() : null;
+      curr = root && root.host ? root.host : null;
+    }
+    return null;
+  }
+
   function findFacebookVideoTarget(video) {
+    const p = location.pathname.toLowerCase();
     if (
-      location.pathname.includes("/watch") ||
-      location.pathname.includes("/reel/") ||
-      location.pathname.includes("/videos/") ||
+      p.includes("/watch") ||
+      p.includes("/reel/") ||
+      p.includes("/videos/") ||
+      p.includes("/share/v/") ||
+      p.includes("/share/r/") ||
       location.search.includes("v=")
     ) {
       return window.location.href;
     }
     const container =
-      video.closest('[role="article"]') ||
-      video.closest('[data-pagelet*="FeedUnit"]') ||
-      video.closest('.userContentWrapper') ||
-      video.closest('div[data-visualcompletion]') ||
+      closestAcrossShadows(video, '[role="article"]') ||
+      closestAcrossShadows(video, '[data-pagelet*="FeedUnit"]') ||
+      closestAcrossShadows(video, ".userContentWrapper") ||
+      closestAcrossShadows(video, "div[data-visualcompletion]") ||
       video.parentElement;
 
-    if (container) {
+    if (container && container.querySelectorAll) {
       const links = Array.from(container.querySelectorAll("a[href]"));
       for (const a of links) {
         const href = a.getAttribute("href") || "";
@@ -175,34 +326,37 @@
           href.includes("/watch?v=") ||
           href.includes("/reel/") ||
           href.includes("/videos/") ||
+          href.includes("/share/v/") ||
+          href.includes("/share/r/") ||
           href.includes("fb.watch/")
         ) {
           try {
             return new URL(href, window.location.origin).href;
-          } catch (e) {
+          } catch (_) {
             return href;
           }
         }
       }
     }
-    const parentA = video.closest("a[href]");
-    if (parentA && parentA.href) {
-      return parentA.href;
-    }
+    const parentA = closestAcrossShadows(video, "a[href]");
+    if (parentA && parentA.href) return parentA.href;
     return null;
   }
 
   function findTwitterVideoTarget(video) {
-    if (location.pathname.includes("/status/")) {
+    const p = location.pathname.toLowerCase();
+    if (p.includes("/status/") || p.includes("/i/spaces/") || p.includes("/i/broadcasts/")) {
       return window.location.href;
     }
-    const article = video.closest("article");
+    const article = closestAcrossShadows(video, "article");
     if (article) {
-      const link = article.querySelector('a[href*="/status/"]');
+      const link = article.querySelector(
+        'a[href*="/status/"], a[href*="/i/spaces/"], a[href*="/i/broadcasts/"]',
+      );
       if (link) {
         try {
           return new URL(link.getAttribute("href"), window.location.origin).href;
-        } catch (e) {
+        } catch (_) {
           return link.href;
         }
       }
@@ -211,20 +365,24 @@
   }
 
   function findInstagramVideoTarget(video) {
+    const p = location.pathname.toLowerCase();
     if (
-      location.pathname.includes("/p/") ||
-      location.pathname.includes("/reel/") ||
-      location.pathname.includes("/tv/")
+      p.includes("/p/") ||
+      p.includes("/reel/") ||
+      p.includes("/tv/") ||
+      p.includes("/stories/")
     ) {
       return window.location.href;
     }
-    const article = video.closest("article");
+    const article = closestAcrossShadows(video, "article");
     if (article) {
-      const link = article.querySelector('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
+      const link = article.querySelector(
+        'a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/stories/"]',
+      );
       if (link) {
         try {
           return new URL(link.getAttribute("href"), window.location.origin).href;
-        } catch (e) {
+        } catch (_) {
           return link.href;
         }
       }
@@ -233,16 +391,20 @@
   }
 
   function findRedditVideoTarget(video) {
-    if (location.pathname.includes("/comments/")) {
+    const p = location.pathname.toLowerCase();
+    if (p.includes("/comments/") || /^\/r\/[^/]+\/s\/[^/]+/.test(p)) {
       return window.location.href;
     }
-    const post = video.closest("shreddit-post, [data-testid='post-container'], div[id^='t3_']");
+    const post = closestAcrossShadows(
+      video,
+      "shreddit-post, [data-testid='post-container'], div[id^='t3_']",
+    );
     if (post) {
-      const link = post.querySelector('a[href*="/comments/"]');
+      const link = post.querySelector('a[href*="/comments/"], a[href*="/s/"]');
       if (link) {
         try {
           return new URL(link.getAttribute("href"), window.location.origin).href;
-        } catch (e) {
+        } catch (_) {
           return link.href;
         }
       }
@@ -250,7 +412,42 @@
     return null;
   }
 
+  function findBilibiliVideoTarget() {
+    const h = location.hostname;
+    const p = location.pathname.toLowerCase();
+    if (hostMatches(h, "player.bilibili.com")) {
+      const params = new URLSearchParams(location.search);
+      const bvid = params.get("bvid");
+      if (bvid && /^BV[a-zA-Z0-9]+$/.test(bvid)) {
+        return `https://www.bilibili.com/video/${bvid}`;
+      }
+      const aid = params.get("aid");
+      if (aid && /^\d+$/.test(aid)) {
+        return `https://www.bilibili.com/video/av${aid}`;
+      }
+      return window.location.href;
+    }
+    if (
+      hostMatches(h, "bilibili.com") ||
+      hostMatches(h, "b23.tv") ||
+      hostMatches(h, "bilibili.tv")
+    ) {
+      if (
+        hostMatches(h, "live.bilibili.com") ||
+        p.includes("/video/") ||
+        p.includes("/bangumi/play/") ||
+        p.includes("/cheese/") ||
+        p.startsWith("/live")
+      ) {
+        return window.location.href;
+      }
+      return window.location.href;
+    }
+    return null;
+  }
+
   function resolveVideoMediaTarget(video) {
+    const h = location.hostname;
     const pageUrl = window.location.href;
     const directSrc = video.currentSrc || video.src || "";
     const isBlobOrData = directSrc.startsWith("blob:") || directSrc.startsWith("data:");
@@ -259,45 +456,48 @@
       directSrc.includes(".m4s") ||
       directSrc.includes("/segment") ||
       directSrc.includes("range=") ||
+      directSrc.includes("bytestart=") ||
       directSrc.includes("googlevideo.com/videoplayback");
 
     // 1. Known media platforms where yt-dlp extracts full formats & audio from page/permalink URL
-    if (location.hostname.includes("facebook.com") || location.hostname.includes("fb.watch")) {
+    if (
+      hostMatches(h, "bilibili.com") ||
+      hostMatches(h, "b23.tv") ||
+      hostMatches(h, "bilibili.tv")
+    ) {
+      const biliTarget = findBilibiliVideoTarget();
+      if (biliTarget) return biliTarget;
+    }
+
+    if (hostMatches(h, "facebook.com") || hostMatches(h, "fb.watch")) {
       const fbTarget = findFacebookVideoTarget(video);
       if (fbTarget) return fbTarget;
     }
 
-    if (location.hostname.includes("twitter.com") || location.hostname.includes("x.com")) {
+    if (hostMatches(h, "twitter.com") || hostMatches(h, "x.com")) {
       const twTarget = findTwitterVideoTarget(video);
       if (twTarget) return twTarget;
     }
 
-    if (location.hostname.includes("instagram.com")) {
+    if (hostMatches(h, "instagram.com")) {
       const igTarget = findInstagramVideoTarget(video);
       if (igTarget) return igTarget;
     }
 
-    if (location.hostname.includes("reddit.com")) {
+    if (hostMatches(h, "reddit.com")) {
       const rdTarget = findRedditVideoTarget(video);
       if (rdTarget) return rdTarget;
     }
 
-    const isKnownMediaSite =
-      location.hostname.includes("youtube.com") ||
-      location.hostname.includes("youtu.be") ||
-      location.hostname.includes("facebook.com") ||
-      location.hostname.includes("fb.watch") ||
-      location.hostname.includes("instagram.com") ||
-      location.hostname.includes("twitter.com") ||
-      location.hostname.includes("x.com") ||
-      location.hostname.includes("tiktok.com") ||
-      location.hostname.includes("vimeo.com") ||
-      location.hostname.includes("dailymotion.com") ||
-      location.hostname.includes("bilibili.com") ||
-      location.hostname.includes("reddit.com") ||
-      location.hostname.includes("twitch.tv") ||
-      location.hostname.includes("rumble.com");
-    if (isKnownMediaSite) {
+    if (hostMatches(h, "youtube.com") || hostMatches(h, "youtube-nocookie.com")) {
+      const embedMatch = location.pathname.match(/^\/embed\/([a-zA-Z0-9_-]{11})/);
+      if (embedMatch && embedMatch[1]) {
+        return `https://www.youtube.com/watch?v=${embedMatch[1]}`;
+      }
+      return pageUrl;
+    }
+
+    if (KNOWN_MEDIA_HOSTS.some((domain) => hostMatches(h, domain))) {
       return pageUrl;
     }
 
@@ -307,21 +507,31 @@
     }
 
     // 3. Check <source> tags inside <video>
-    const sources = Array.from(video.querySelectorAll("source"));
-    for (const s of sources) {
-      const sSrc = s.src || s.getAttribute("data-src") || "";
-      if (sSrc && !sSrc.startsWith("blob:") && !sSrc.startsWith("data:") && !sSrc.includes(".ts")) {
-        return sSrc;
+    if (video.querySelectorAll) {
+      const sources = Array.from(video.querySelectorAll("source"));
+      for (const s of sources) {
+        const sSrc = s.src || s.getAttribute("data-src") || "";
+        if (
+          sSrc &&
+          !sSrc.startsWith("blob:") &&
+          !sSrc.startsWith("data:") &&
+          !sSrc.includes(".ts") &&
+          !sSrc.includes(".m4s")
+        ) {
+          return sSrc;
+        }
       }
     }
 
-    // 3. Wistia Video Embed Detection (e.g. Kajabi, Teachable, UrbanForex, course portals)
+    // 4. Wistia Video Embed Detection
     try {
       const wistiaElem =
-        video.closest(".wistia_embed, [class*='wistia_async_'], [id^='wistia_']") ||
+        closestAcrossShadows(video, ".wistia_embed, [class*='wistia_async_'], [id^='wistia_']") ||
         document.querySelector(".wistia_embed, [class*='wistia_async_'], [id^='wistia_']");
       if (wistiaElem) {
-        const classMatch = wistiaElem.className && wistiaElem.className.match(/wistia_async_([a-zA-Z0-9]+)/);
+        const classMatch =
+          wistiaElem.className &&
+          String(wistiaElem.className).match(/wistia_async_([a-zA-Z0-9]+)/);
         if (classMatch && classMatch[1]) {
           return `https://fast.wistia.net/embed/iframe/${classMatch[1]}`;
         }
@@ -332,41 +542,45 @@
       }
       const htmlMatch =
         document.documentElement.innerHTML.match(/wistia_async_([a-zA-Z0-9]+)/) ||
-        document.documentElement.innerHTML.match(/fast\.wistia\.(?:net|com)\/embed\/(?:iframe|medias)\/([a-zA-Z0-9]+)/);
+        document.documentElement.innerHTML.match(
+          /fast\.wistia\.(?:net|com)\/embed\/(?:iframe|medias)\/([a-zA-Z0-9]+)/,
+        );
       if (htmlMatch && htmlMatch[1]) {
         return `https://fast.wistia.net/embed/iframe/${htmlMatch[1]}`;
       }
-    } catch (e) {}
+    } catch (_) {}
 
-    // 4. Vimeo Embed Detection
+    // 5. Vimeo Embed Detection
     try {
       const vimeoIframe =
-        video.closest("iframe[src*='vimeo.com']") ||
+        closestAcrossShadows(video, "iframe[src*='vimeo.com']") ||
         document.querySelector("iframe[src*='player.vimeo.com/video/'], iframe[src*='vimeo.com']");
-      if (vimeoIframe && vimeoIframe.src) {
-        return vimeoIframe.src;
-      }
-      const vimeoElem = video.closest("[data-vimeo-id]") || document.querySelector("[data-vimeo-id]");
+      if (vimeoIframe && vimeoIframe.src) return vimeoIframe.src;
+      const vimeoElem =
+        closestAcrossShadows(video, "[data-vimeo-id]") || document.querySelector("[data-vimeo-id]");
       if (vimeoElem && vimeoElem.dataset && vimeoElem.dataset.vimeoId) {
         return `https://player.vimeo.com/video/${vimeoElem.dataset.vimeoId}`;
       }
-    } catch (e) {}
+    } catch (_) {}
 
-    // 5. YouTube Embed Detection
+    // 6. YouTube Embed Detection
     try {
       const ytIframe =
-        video.closest("iframe[src*='youtube.com'], iframe[src*='youtube-nocookie.com']") ||
-        document.querySelector("iframe[src*='youtube.com/embed/'], iframe[src*='youtube-nocookie.com/embed/']");
+        closestAcrossShadows(
+          video,
+          "iframe[src*='youtube.com'], iframe[src*='youtube-nocookie.com']",
+        ) ||
+        document.querySelector(
+          "iframe[src*='youtube.com/embed/'], iframe[src*='youtube-nocookie.com/embed/']",
+        );
       if (ytIframe && ytIframe.src) {
         const match = ytIframe.src.match(/\/embed\/([a-zA-Z0-9_-]{11})/);
-        if (match && match[1]) {
-          return `https://www.youtube.com/watch?v=${match[1]}`;
-        }
+        if (match && match[1]) return `https://www.youtube.com/watch?v=${match[1]}`;
         return ytIframe.src;
       }
-    } catch (e) {}
+    } catch (_) {}
 
-    // 6. Generic Video Iframes (Dailymotion, Loom, Rumble, Streamtape, etc.)
+    // 7. Generic Video Iframes
     try {
       const iframes = Array.from(document.querySelectorAll("iframe"));
       for (const f of iframes) {
@@ -376,75 +590,140 @@
           s.includes("loom.com/embed") ||
           s.includes("rumble.com/embed") ||
           s.includes("streamtape.com/e/") ||
+          s.includes("player.bilibili.com") ||
           s.includes("/embed/") ||
           s.includes("/player/")
         ) {
           return s;
         }
       }
-    } catch (e) {}
+    } catch (_) {}
 
-    // 7. Check browser Performance Resource Timing for active .m3u8 or .mpd manifests
+    // 8. Browser Performance Resource Timing for active .m3u8 / .mpd manifests
     try {
       const resources = window.performance.getEntriesByType("resource");
       for (let i = resources.length - 1; i >= 0; i--) {
         const name = resources[i].name || "";
-        if (name.includes(".m3u8") || name.includes(".mpd")) {
+        if (/\.m3u8(?:$|[?#&/])|\.mpd(?:$|[?#&/])/i.test(name)) {
           return name;
         }
       }
-    } catch (e) {}
+    } catch (_) {}
 
-    // 8. Fallback to pageUrl
     return pageUrl;
   }
 
-  function attachToVideo(video) {
-    if (video.dataset.nextdmAttached) return;
-    video.dataset.nextdmAttached = "true";
+  // Walk out of any open ShadowRoot so our injected content.css always styles the badge.
+  function findBadgeParent(video) {
+    let curr = video;
+    while (curr) {
+      if (curr.parentElement && !(curr.parentNode instanceof ShadowRoot)) {
+        return curr.parentElement;
+      }
+      const root = curr.getRootNode ? curr.getRootNode() : null;
+      if (root instanceof ShadowRoot && root.host) {
+        curr = root.host;
+      } else {
+        return curr.parentElement || null;
+      }
+    }
+    return null;
+  }
 
-    // Find parent container or place relatively
-    let parent = video.parentElement;
+  function attachToVideo(video) {
+    if (attachedVideos.has(video)) return;
+    attachedVideos.add(video);
+
+    const parent = findBadgeParent(video);
     if (!parent) return;
 
-    // Check if parent has relative/absolute positioning
-    const style = window.getComputedStyle(parent);
-    if (style.position === "static") {
-      parent.style.position = "relative";
-    }
+    try {
+      const style = window.getComputedStyle(parent);
+      if (style.position === "static" && parent !== document.body && parent !== document.documentElement) {
+        parent.style.position = "relative";
+      }
+    } catch (_) {}
 
     const badge = createBadge(video);
     parent.appendChild(badge);
 
-    // Auto-hide if video is tiny (e.g. tracking pixel or preview icon < 160px)
     function checkSize() {
       const rect = video.getBoundingClientRect();
-      if (rect.width < 180 || rect.height < 120) {
+      const parentRect = parent.getBoundingClientRect();
+      const w = Math.max(rect.width, video.tagName === "BWP-VIDEO" ? parentRect.width : 0);
+      const h = Math.max(rect.height, video.tagName === "BWP-VIDEO" ? parentRect.height : 0);
+      if (w < 180 || h < 120) {
         badge.style.display = "none";
       } else {
         badge.style.display = "flex";
       }
     }
+
     checkSize();
     video.addEventListener("loadedmetadata", checkSize);
     video.addEventListener("play", checkSize);
+
+    if (typeof ResizeObserver === "function") {
+      try {
+        const ro = new ResizeObserver(() => checkSize());
+        ro.observe(video);
+        if (parent !== video) ro.observe(parent);
+      } catch (_) {}
+    } else {
+      window.addEventListener("resize", checkSize);
+    }
   }
 
-  function scanMedia() {
-    const videos = document.querySelectorAll("video");
-    videos.forEach((v) => {
-      // Don't attach to zero-size or hidden videos
-      if (v.offsetWidth > 0 || v.offsetHeight > 0 || v.src || v.currentSrc) {
+  function collectMediaElements(root, out) {
+    if (!root || !root.querySelectorAll) return;
+    const elems = root.querySelectorAll("*");
+    for (let i = 0; i < elems.length; i++) {
+      const el = elems[i];
+      if (el.tagName === "VIDEO" || el.tagName === "BWP-VIDEO") {
+        out.push(el);
+      }
+      if (el.shadowRoot) {
+        observeRoot(el.shadowRoot);
+        collectMediaElements(el.shadowRoot, out);
+      }
+    }
+  }
+
+  function scanRoot(root) {
+    const videos = [];
+    collectMediaElements(root || document, videos);
+    for (const v of videos) {
+      if (
+        v.offsetWidth > 0 ||
+        v.offsetHeight > 0 ||
+        v.src ||
+        v.currentSrc ||
+        v.tagName === "BWP-VIDEO"
+      ) {
         attachToVideo(v);
       }
-    });
+    }
   }
 
-  // Initial scan and mutation observer
-  scanMedia();
-  const observer = new MutationObserver(() => scanMedia());
-  observer.observe(document.body || document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
+  let scanQueued = false;
+  function scheduleScan() {
+    if (scanQueued) return;
+    scanQueued = true;
+    setTimeout(() => {
+      scanQueued = false;
+      scanRoot(document);
+    }, 120);
+  }
+
+  function observeRoot(root) {
+    if (!root || observedRoots.has(root)) return;
+    observedRoots.add(root);
+    try {
+      const observer = new MutationObserver(() => scheduleScan());
+      observer.observe(root, { childList: true, subtree: true });
+    } catch (_) {}
+  }
+
+  scanRoot(document);
+  observeRoot(document.body || document.documentElement);
 })();

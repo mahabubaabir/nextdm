@@ -67,19 +67,38 @@ export function categorySubfolder(category: string): string {
   }
 }
 
-export function joinCategoryPath(baseDir: string, category: string): string {
+export function joinCategoryPath(
+  baseDir: string,
+  category: string,
+  options?: { categoryRouting?: boolean; replaceCategory?: string; knownBaseDir?: string },
+): string {
   if (!baseDir) return "";
-  const sub = categorySubfolder(category);
   const sep = baseDir.includes("\\") ? "\\" : "/";
-  let cleanBase = baseDir.replace(/[\\/]+$/, "");
-  const knownFolders = ["video", "compressed", "documents", "music", "programs", "images", "other"];
+  const cleanBase = baseDir.replace(/[\\/]+$/, "");
+  if (options?.categoryRouting === false) return cleanBase;
+
+  const sub = categorySubfolder(category);
   const parts = cleanBase.split(/[\\/]/);
-  const lastPart = parts[parts.length - 1];
-  if (lastPart && knownFolders.includes(lastPart.toLowerCase())) {
-    parts.pop();
-    cleanBase = parts.join(sep);
+  const lastPart = parts[parts.length - 1] ?? "";
+  const cleanKnownBase = options?.knownBaseDir?.replace(/[\\/]+$/, "") ?? "";
+  const isKnownBase = Boolean(cleanKnownBase && cleanBase === cleanKnownBase);
+
+  let stem = cleanBase;
+  if (!isKnownBase && options?.replaceCategory) {
+    const prevSub = categorySubfolder(options.replaceCategory);
+    if (prevSub && lastPart.toLowerCase() === prevSub.toLowerCase()) {
+      parts.pop();
+      stem = parts.join(sep);
+    }
   }
-  return sub ? `${cleanBase}${sep}${sub}` : cleanBase;
+
+  if (!sub) return stem || cleanBase;
+  const stemParts = stem.split(/[\\/]/);
+  const stemLast = stemParts[stemParts.length - 1] ?? "";
+  if (stemLast.toLowerCase() === sub.toLowerCase()) {
+    return stem;
+  }
+  return stem ? `${stem}${sep}${sub}` : `${sep}${sub}`;
 }
 
 const STATUS_LABELS: Record<DownloadStatus, string> = {
@@ -196,11 +215,75 @@ export function isProbablyUrl(value: string): boolean {
 }
 
 export const DOWNLOADABLE_EXTENSIONS = [
-  ".zip", ".rar", ".7z", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".iso",
+  ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz",
+  ".tar.gz", ".tar.bz2", ".tar.xz", ".iso",
   ".deb", ".rpm", ".appimage", ".exe", ".msi", ".dmg", ".pkg", ".apk",
-  ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".mp3", ".flac", ".wav",
-  ".pdf", ".docx", ".xlsx", ".pptx"
+  ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".3gp", ".m4v",
+  ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac",
+  ".m3u8", ".mpd", ".m4s",
+  ".pdf", ".docx", ".xlsx", ".pptx", ".epub",
 ];
+
+const NON_MEDIA_DOWNLOAD_EXTENSIONS = [
+  ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz",
+  ".tar.gz", ".tar.bz2", ".tar.xz", ".iso",
+  ".deb", ".rpm", ".appimage", ".exe", ".msi", ".dmg", ".pkg", ".apk",
+  ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub", ".txt", ".csv", ".json",
+];
+
+const MEDIA_HOSTS = [
+  "bilibili.com", "b23.tv", "bilibili.tv", "bilivideo.com", "bilivideo.cn",
+  "youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be",
+  "facebook.com", "fb.watch", "instagram.com", "tiktok.com",
+  "twitter.com", "x.com", "reddit.com", "v.redd.it", "redd.it",
+  "vimeo.com", "dailymotion.com", "dai.ly", "twitch.tv", "clips.twitch.tv",
+  "kick.com", "odysee.com", "streamable.com", "soundcloud.com", "rumble.com",
+  "streamtape.com", "wistia.com", "wistia.net", "loom.com", "bitchute.com",
+  "jwplatform.com", "kaltura.com", "vk.com", "ok.ru",
+];
+
+const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk",
+  "co.jp", "ne.jp", "or.jp",
+  "com.au", "net.au", "org.au",
+  "com.br", "com.mx", "com.cn", "com.tw", "com.hk",
+  "co.in", "co.kr", "co.nz", "co.za",
+]);
+
+export function hostMatches(hostname: string, domain: string): boolean {
+  const h = hostname.toLowerCase().replace(/\.+$/, "");
+  const d = domain.toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!h || !d) return false;
+  return h === d || h.endsWith(`.${d}`);
+}
+
+function registrableDomain(hostname: string): string {
+  const h = hostname.toLowerCase().replace(/\.+$/, "");
+  if (!h) return "";
+  if (h.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return h;
+  const parts = h.split(".").filter(Boolean);
+  if (parts.length <= 2) return parts.join(".");
+  const lastTwo = parts.slice(-2).join(".");
+  if (TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+export function sameSiteOrigin(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  try {
+    const hostA = new URL(a).hostname;
+    const hostB = new URL(b).hostname;
+    if (!hostA || !hostB) return false;
+    if (hostMatches(hostA, hostB) || hostMatches(hostB, hostA)) return true;
+    const regA = registrableDomain(hostA);
+    const regB = registrableDomain(hostB);
+    return Boolean(regA && regB && regA === regB);
+  } catch {
+    return false;
+  }
+}
 
 export function isDownloadableUrl(url: string): boolean {
   if (!isProbablyUrl(url)) return false;
@@ -215,37 +298,17 @@ export function isDownloadableUrl(url: string): boolean {
 
 export function isMediaSiteUrl(url: string): boolean {
   if (!isProbablyUrl(url)) return false;
-  const lower = url.toLowerCase();
-  if (lower.includes(".m3u8") || lower.includes(".mpd") || lower.includes(".f4m") || lower.includes(".ism/")) {
-    return true;
-  }
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
     const path = parsed.pathname.toLowerCase();
-    return (
-      host.includes("youtube.com") ||
-      host.includes("youtu.be") ||
-      host.includes("facebook.com") ||
-      host.includes("fb.watch") ||
-      host.includes("instagram.com") ||
-      host.includes("tiktok.com") ||
-      host.includes("twitter.com") ||
-      host.includes("x.com") ||
-      host.includes("vimeo.com") ||
-      host.includes("dailymotion.com") ||
-      host.includes("twitch.tv") ||
-      host.includes("bilibili.com") ||
-      host.includes("soundcloud.com") ||
-      host.includes("rumble.com") ||
-      host.includes("streamtape.com") ||
-      host.includes("wistia.com") ||
-      host.includes("wistia.net") ||
-      host.includes("loom.com") ||
-      host.includes("bitchute.com") ||
-      path.includes("/embed/") ||
-      path.includes("/iframe/")
-    );
+    if (NON_MEDIA_DOWNLOAD_EXTENSIONS.some((ext) => path.endsWith(ext))) {
+      return false;
+    }
+    if (path.includes(".m3u8") || path.includes(".mpd") || path.includes(".f4m") || path.includes(".ism/")) {
+      return true;
+    }
+    return MEDIA_HOSTS.some((domain) => hostMatches(host, domain));
   } catch {
     return false;
   }

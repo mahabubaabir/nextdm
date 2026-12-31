@@ -20,6 +20,7 @@ export interface DownloadInfo {
   downloaded: number;
   status: DownloadStatus;
   resumable: boolean;
+  media?: boolean;
   contentType: string | null;
   category: string;
   error: string | null;
@@ -92,6 +93,31 @@ export interface MediaInfo {
   uploader: string | null;
   formats: MediaFormat[];
   extractor: string;
+}
+
+export interface CookieEntry {
+  domain: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+  expirationDate?: number;
+  name: string;
+  value: string;
+}
+
+export interface MediaGrabPayload {
+  grabId?: string;
+  url: string;
+  title?: string;
+  cookies?: string;
+  cookieEntries?: CookieEntry[];
+  referrer?: string;
+  pageUrl?: string;
+  sourceUrl?: string;
+  userAgent?: string;
+  headers?: Record<string, string>;
+  playlistBody?: string;
+  mediaAudioUrl?: string;
 }
 
 export interface Settings {

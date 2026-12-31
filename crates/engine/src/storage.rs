@@ -327,6 +327,31 @@ impl Storage {
         Ok(())
     }
 
+    /// Persist a group of settings in one transaction so backup restore cannot
+    /// leave the database partially updated.
+    pub fn set_settings_batch(&self, settings: &BTreeMap<String, serde_json::Value>) -> Result<()> {
+        let serialized = settings
+            .iter()
+            .map(|(key, value)| {
+                serde_json::to_string(value)
+                    .map(|value| (key.as_str(), value))
+                    .map_err(|error| crate::error::Error::message(error.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut conn = self.conn.lock().expect("storage mutex poisoned");
+        let transaction = conn.transaction()?;
+        for (key, value) in serialized {
+            transaction.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn all_settings(&self) -> Result<BTreeMap<String, serde_json::Value>> {
         let conn = self.conn.lock().expect("storage mutex poisoned");
         let mut statement = conn.prepare("SELECT key, value FROM settings")?;

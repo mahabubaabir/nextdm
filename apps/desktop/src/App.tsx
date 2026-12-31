@@ -16,9 +16,8 @@ import { DownloadFileInfoDialog } from "./components/DownloadFileInfoDialog";
 import { DownloadProgressDialog } from "./components/DownloadProgressDialog";
 import { DownloadCompleteDialog } from "./components/DownloadCompleteDialog";
 import { OptionsDialog } from "./components/OptionsDialog";
-import { MediaDialog } from "./components/MediaDialog";
+import { MediaDialog, type MediaDownloadRequest } from "./components/MediaDialog";
 import { AboutView } from "./components/AboutView";
-import { UpdateManagerDialog } from "./components/UpdateManagerDialog";
 import { Modal } from "./components/Modal";
 import { Logo } from "./components/Icons";
 import { DEFAULT_SETTINGS, categoryLabel, cx, isDownloadableUrl, isMediaSiteUrl, isProbablyUrl, readSettings } from "./lib";
@@ -26,6 +25,7 @@ import type {
   DownloadInfo,
   EngineEvent,
   Filter,
+  MediaGrabPayload,
   Settings,
   SortColumn,
   SortState,
@@ -81,37 +81,47 @@ function App() {
   const [sort, setSort] = useState<SortState>({ column: "date", direction: "desc" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [dialog, setDialog] = useState<"add" | "options" | "media" | "about" | null>(null);
-  const [updateManagerOpen, setUpdateManagerOpen] = useState(false);
   const [initialUrls, setInitialUrls] = useState("");
-  const [mediaDialogUrl, setMediaDialogUrl] = useState<string>("");
-  const [mediaDialogCookies, setMediaDialogCookies] = useState<string>("");
+  const [mediaGrabContext, setMediaGrabContext] = useState<MediaGrabPayload | null>(null);
   const [fileInfoUrl, setFileInfoUrl] = useState<string | null>(null);
   const [activeProgressId, setActiveProgressId] = useState<string | null>(null);
   const [completedDownload, setCompletedDownload] = useState<DownloadInfo | null>(null);
   const [clipboardDetectedUrl, setClipboardDetectedUrl] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; download: DownloadInfo } | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [engineVersion, setEngineVersion] = useState("0.2.3");
+  const [engineVersion, setEngineVersion] = useState("0.2.6");
 
-  const engineVersionRef = useRef(engineVersion);
   const lastSelected = useRef<string | null>(null);
   const settingsRef = useRef(settings);
   const themeBackup = useRef<Settings["theme"]>("classic");
   const dialogRef = useRef<string | null>(null);
   const clipboardSeen = useRef("");
   const toastCounter = useRef(0);
+  const seenGrabIdsRef = useRef<Set<string>>(new Set());
+  const completionQueueRef = useRef<DownloadInfo[]>([]);
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
 
   useEffect(() => {
-    engineVersionRef.current = engineVersion;
-  }, [engineVersion]);
-
-  useEffect(() => {
     dialogRef.current = dialog;
   }, [dialog]);
+
+  const openMediaGrab = useCallback((payload: MediaGrabPayload) => {
+    if (!payload?.url) return;
+    if (payload.grabId) {
+      const seen = seenGrabIdsRef.current;
+      if (seen.has(payload.grabId)) return;
+      seen.add(payload.grabId);
+      if (seen.size > 200) {
+        const oldest = seen.values().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
+    }
+    setMediaGrabContext(payload);
+    setDialog("media");
+  }, []);
 
   const notify = useCallback((kind: ToastMessage["kind"], message: string) => {
     const id = ++toastCounter.current;
@@ -198,7 +208,18 @@ function App() {
               notify("success", `Completed: ${payload.download.fileName}`);
             }
             setActiveProgressId((current) => (current === payload.download.id ? null : current));
-            setCompletedDownload(payload.download);
+            setCompletedDownload((current) => {
+              if (current) {
+                if (
+                  current.id !== payload.download.id &&
+                  !completionQueueRef.current.some((d) => d.id === payload.download.id)
+                ) {
+                  completionQueueRef.current.push(payload.download);
+                }
+                return current;
+              }
+              return payload.download;
+            });
           }
         });
 
@@ -211,12 +232,9 @@ function App() {
           notify("error", message);
         });
 
-        unlistenMediaGrab = await listen<{ url: string; title?: string; cookies?: string }>("browser://media_grab", (event) => {
-          const { url, cookies } = event.payload;
-          if (url) {
-            setMediaDialogCookies(cookies || "");
-            setMediaDialogUrl(url);
-            setDialog("media");
+        unlistenMediaGrab = await listen<MediaGrabPayload>("browser://media_grab", (event) => {
+          if (event.payload?.url) {
+            openMediaGrab(event.payload);
           }
         });
 
@@ -225,6 +243,13 @@ function App() {
             notify("error", event.payload.message || "Media download failed.");
           }
         });
+
+        const pendingGrabs = await invoke<MediaGrabPayload[]>("take_pending_media_grabs").catch(() => []);
+        if (!disposed && Array.isArray(pendingGrabs) && pendingGrabs.length > 0) {
+          for (const grab of pendingGrabs) {
+            if (grab?.url) openMediaGrab(grab);
+          }
+        }
       } catch {
         /* event bridge unavailable outside Tauri */
       }
@@ -238,7 +263,7 @@ function App() {
       unlistenMediaGrab?.();
       unlistenMediaStatus?.();
     };
-  }, [notify]);
+  }, [notify, openMediaGrab]);
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -262,7 +287,7 @@ function App() {
           !text ||
           text === clipboardSeen.current ||
           text.length > 2048 ||
-          !isDownloadableUrl(text)
+          (!isDownloadableUrl(text) && !isMediaSiteUrl(text))
         ) {
           return;
         }
@@ -274,39 +299,6 @@ function App() {
     }, 1500);
     return () => window.clearInterval(timer);
   }, [settings.clipboardMonitor, fileInfoUrl]);
-
-  useEffect(() => {
-    // Check for updates on startup
-    const timer = window.setTimeout(async () => {
-      try {
-        const res = await fetch("https://api.github.com/repos/mahabubaabir/nextdm/releases/latest", {
-          headers: { Accept: "application/vnd.github.v3+json" },
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        const tag = (data.tag_name || "").replace(/^v/, "");
-        const current = engineVersionRef.current;
-        const tagParts = tag.split(".").map(Number);
-        const curParts = current.split(".").map(Number);
-        let isNewer = false;
-        for (let i = 0; i < Math.max(tagParts.length, curParts.length); i++) {
-          const t = tagParts[i] || 0;
-          const c = curParts[i] || 0;
-          if (t > c) {
-            isNewer = true;
-            break;
-          }
-          if (t < c) break;
-        }
-        if (isNewer) {
-          notify("info", `Update available: NextDM v${tag}. Open Options > About to download.`);
-        }
-      } catch {
-        /* offline or network error */
-      }
-    }, 4000);
-    return () => window.clearTimeout(timer);
-  }, [notify]);
 
   const changeTheme = useCallback(
     (theme: Settings["theme"]) => {
@@ -369,8 +361,8 @@ function App() {
     }
   }, [filter]);
 
-  const canStart = selectedDownloads.some((download) =>
-    ["paused", "error", "cancelled", "queued"].includes(download.status),
+  const canStart = selectedDownloads.some(
+    (download) => !download.media && ["paused", "error", "cancelled", "queued"].includes(download.status),
   );
   const canPause = selectedDownloads.some((download) =>
     ["queued", "connecting", "downloading"].includes(download.status),
@@ -401,12 +393,32 @@ function App() {
     setDialog(null);
   };
 
+  const pauseDownloadItem = (download: DownloadInfo) => {
+    if (download.media) {
+      notify("info", "Stopping media download — yt-dlp transfers cannot be paused or resumed mid-stream.");
+    }
+    invoke("pause_download", { id: download.id }).catch((error) => notify("error", String(error)));
+  };
+
+  const resumeDownloadItem = (download: DownloadInfo) => {
+    if (download.media) {
+      notify("info", "yt-dlp media downloads cannot be resumed mid-stream. Restart from the Video Extractor.");
+      return;
+    }
+    invoke("resume_download", { id: download.id }).catch((error) => notify("error", String(error)));
+  };
+
+  const cancelDownloadItem = (download: DownloadInfo) => {
+    if (download.media) {
+      notify("info", "Cancelling media download (stopping yt-dlp process)…");
+    }
+    invoke("cancel_download", { id: download.id }).catch((error) => notify("error", String(error)));
+  };
+
   const startSelected = async () => {
     for (const download of selectedDownloads) {
       if (["paused", "error", "cancelled", "queued"].includes(download.status)) {
-        invoke("resume_download", { id: download.id }).catch((error) =>
-          notify("error", String(error)),
-        );
+        resumeDownloadItem(download);
       }
     }
   };
@@ -414,9 +426,7 @@ function App() {
   const pauseSelected = async () => {
     for (const download of selectedDownloads) {
       if (["queued", "connecting", "downloading"].includes(download.status)) {
-        invoke("pause_download", { id: download.id }).catch((error) =>
-          notify("error", String(error)),
-        );
+        pauseDownloadItem(download);
       }
     }
   };
@@ -453,7 +463,7 @@ function App() {
 
   const startAll = () => {
     for (const download of downloads) {
-      if (["paused", "error", "cancelled"].includes(download.status)) {
+      if (!download.media && ["paused", "error", "cancelled"].includes(download.status)) {
         invoke("resume_download", { id: download.id }).catch((error) => notify("error", String(error)));
       }
     }
@@ -462,7 +472,7 @@ function App() {
   const pauseAll = () => {
     for (const download of downloads) {
       if (["queued", "connecting", "downloading"].includes(download.status)) {
-        invoke("pause_download", { id: download.id }).catch((error) => notify("error", String(error)));
+        pauseDownloadItem(download);
       }
     }
   };
@@ -492,25 +502,24 @@ function App() {
     }
   };
 
-  const startMediaDownload = (
-    url: string,
-    formatId: string | null,
-    fileStem: string,
-    expectedSize?: number | null,
-    cookies?: string | null,
-    formatKind?: string | null,
-    extension?: string | null,
-  ) => {
-    notify("info", `Downloading media: ${fileStem || "video"}...`);
+  const startMediaDownload = (payload: MediaDownloadRequest) => {
+    notify("info", `Downloading media: ${payload.fileStem || "video"}...`);
     invoke<DownloadInfo>("media_download", {
-      url,
-      formatId,
-      fileStem,
+      url: payload.url,
+      formatId: payload.formatId,
+      fileStem: payload.fileStem,
       directory: settings.defaultDir || null,
-      expectedSize: expectedSize ?? null,
-      cookies: cookies || mediaDialogCookies || null,
-      formatKind: formatKind ?? null,
-      extension: extension ?? null,
+      expectedSize: payload.expectedSize ?? null,
+      cookies: payload.cookies ?? null,
+      cookieEntries: payload.cookieEntries ?? null,
+      referrer: payload.referrer ?? null,
+      userAgent: payload.userAgent ?? null,
+      headers: payload.headers ?? null,
+      formatKind: payload.formatKind ?? null,
+      extension: payload.extension ?? null,
+      formatHasAudio: payload.formatHasAudio ?? null,
+      mediaAudioUrl: payload.mediaAudioUrl ?? null,
+      playlistBody: payload.playlistBody ?? null,
     })
       .then((info) => {
         setDownloads((current) => upsert(current, info));
@@ -602,7 +611,7 @@ function App() {
       items: [
         { label: "Add URL (Download File Info)…", shortcut: "Ctrl+N", onClick: () => openAdd() },
         { label: "Batch Add URLs…", onClick: () => openBatchAdd() },
-        { label: "Download Video…", onClick: () => { setMediaDialogUrl(""); setDialog("media"); } },
+        { label: "Download Video…", onClick: () => { setMediaGrabContext(null); setDialog("media"); } },
         { separator: true },
         { label: "Open Download Folder", onClick: downloadFolder },
         { separator: true },
@@ -689,7 +698,6 @@ function App() {
     {
       label: "Help",
       items: [
-        { label: "Update Manager…", onClick: () => setUpdateManagerOpen(true) },
         { label: "About NextDM", onClick: () => setDialog("about") },
       ],
     },
@@ -719,20 +727,21 @@ function App() {
         { separator: true },
         {
           label: ["queued", "connecting", "downloading"].includes(contextMenu.download.status)
-            ? "Pause"
+            ? contextMenu.download.media
+              ? "Stop"
+              : "Pause"
             : "Resume",
           icon: ["queued", "connecting", "downloading"].includes(contextMenu.download.status)
             ? "pause"
             : "start",
-          disabled: contextMenu.download.status === "completed",
+          disabled:
+            contextMenu.download.status === "completed" ||
+            (Boolean(contextMenu.download.media) &&
+              !["queued", "connecting", "downloading"].includes(contextMenu.download.status)),
           onClick: () =>
             ["queued", "connecting", "downloading"].includes(contextMenu.download.status)
-              ? invoke("pause_download", { id: contextMenu.download.id }).catch((error) =>
-                  notify("error", String(error)),
-                )
-              : invoke("resume_download", { id: contextMenu.download.id }).catch((error) =>
-                  notify("error", String(error)),
-                ),
+              ? pauseDownloadItem(contextMenu.download)
+              : resumeDownloadItem(contextMenu.download),
         },
         {
           label: "Remove from List",
@@ -786,7 +795,8 @@ function App() {
           .split(/\r?\n/)
           .map((value) => value.trim())
           .filter(isProbablyUrl);
-        if (urls.length > 0) openAdd(urls.join("\n"));
+        if (urls.length > 1) openBatchAdd(urls.join("\n"));
+        else if (urls.length === 1) openAdd(urls[0]);
       }}
     >
       <MenuBar menus={menus} />
@@ -796,7 +806,7 @@ function App() {
         onPause={pauseSelected}
         onRemove={() => removeSelected(false)}
         onOptions={openOptions}
-        onMedia={() => setDialog("media")}
+        onMedia={() => { setMediaGrabContext(null); setDialog("media"); }}
         onRefresh={refresh}
         search={search}
         onSearch={setSearch}
@@ -824,7 +834,7 @@ function App() {
               setContextMenu({ x: event.clientX, y: event.clientY, download });
             }}
             onAdd={() => openAdd()}
-            onMedia={() => setDialog("media")}
+            onMedia={() => { setMediaGrabContext(null); setDialog("media"); }}
           />
         </main>
       </div>
@@ -852,6 +862,10 @@ function App() {
         initialUrls={initialUrls}
         onClose={() => setDialog(null)}
         onAdded={(count) => notify("success", `${count} download${count === 1 ? "" : "s"} added.`)}
+        onOpenMediaExtractor={(url) => {
+          setDialog(null);
+          openMediaGrab({ url });
+        }}
       />
 
       <DownloadFileInfoDialog
@@ -863,8 +877,7 @@ function App() {
         onClose={() => setFileInfoUrl(null)}
         onOpenMediaExtractor={(url) => {
           setFileInfoUrl(null);
-          setMediaDialogUrl(url);
-          setDialog("media");
+          openMediaGrab({ url });
         }}
         onStart={(download) => {
           setFileInfoUrl(null);
@@ -879,15 +892,23 @@ function App() {
       <DownloadProgressDialog
         open={activeProgressDownload !== null}
         download={activeProgressDownload}
+        globalSpeedLimit={settings.speedLimit}
+        onSpeedLimitChange={(limit) => setSettings((current) => ({ ...current, speedLimit: limit }))}
         onClose={() => setActiveProgressId(null)}
         onPause={(id) => {
-          invoke("pause_download", { id }).catch((err) => notify("error", String(err)));
+          const item = downloads.find((d) => d.id === id);
+          if (item) pauseDownloadItem(item);
+          else invoke("pause_download", { id }).catch((err) => notify("error", String(err)));
         }}
         onResume={(id) => {
-          invoke("resume_download", { id }).catch((err) => notify("error", String(err)));
+          const item = downloads.find((d) => d.id === id);
+          if (item) resumeDownloadItem(item);
+          else invoke("resume_download", { id }).catch((err) => notify("error", String(err)));
         }}
         onCancel={(id) => {
-          invoke("cancel_download", { id }).catch((err) => notify("error", String(err)));
+          const item = downloads.find((d) => d.id === id);
+          if (item) cancelDownloadItem(item);
+          else invoke("cancel_download", { id }).catch((err) => notify("error", String(err)));
           setActiveProgressId(null);
         }}
       />
@@ -895,7 +916,10 @@ function App() {
       <DownloadCompleteDialog
         open={completedDownload !== null}
         download={completedDownload}
-        onClose={() => setCompletedDownload(null)}
+        onClose={() => {
+          const next = completionQueueRef.current.shift() ?? null;
+          setCompletedDownload(next);
+        }}
       />
 
       {clipboardDetectedUrl && (
@@ -944,8 +968,7 @@ function App() {
                 const u = clipboardDetectedUrl;
                 setClipboardDetectedUrl(null);
                 if (isMediaSiteUrl(u)) {
-                  setMediaDialogUrl(u);
-                  setDialog("media");
+                  openMediaGrab({ url: u });
                 } else {
                   setFileInfoUrl(u);
                 }
@@ -976,21 +999,16 @@ function App() {
           notify("success", "Settings restored from backup.");
         }}
         onPreviewTheme={(theme) => setSettings((current) => ({ ...current, theme }))}
-        onOpenUpdateManager={() => {
-          closeOptions();
-          setUpdateManagerOpen(true);
-        }}
       />
 
       <MediaDialog
         open={dialog === "media"}
-        initialUrl={mediaDialogUrl}
-        cookies={mediaDialogCookies}
+        initialUrl={mediaGrabContext?.url ?? ""}
+        grabContext={mediaGrabContext}
         defaultDir={settings.defaultDir}
         categoryRouting={settings.categoryRouting ?? true}
         onClose={() => {
-          setMediaDialogUrl("");
-          setMediaDialogCookies("");
+          setMediaGrabContext(null);
           setDialog(null);
         }}
         onDownload={startMediaDownload}
@@ -1010,22 +1028,9 @@ function App() {
             </div>
           }
         >
-          <AboutView
-            engineVersion={engineVersion}
-            onOpenUpdateManager={() => {
-              setDialog(null);
-              setUpdateManagerOpen(true);
-            }}
-          />
+          <AboutView engineVersion={engineVersion} />
         </Modal>
       ) : null}
-
-      <UpdateManagerDialog
-        open={updateManagerOpen}
-        currentVersion={engineVersion}
-        onClose={() => setUpdateManagerOpen(false)}
-        onOpenOptions={openOptions}
-      />
 
       <Toasts toasts={toasts} onDismiss={(id) => setToasts((current) => current.filter((toast) => toast.id !== id))} />
     </div>

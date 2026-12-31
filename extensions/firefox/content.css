@@ -99,3 +99,8 @@
   background: #1468d4 !important;
   border-color: #3b8ff0 !important;
 }
+
+.nextdm-video-badge-error {
+  background: #bd2f2f !important;
+  border-color: #f07b7b !important;
+}

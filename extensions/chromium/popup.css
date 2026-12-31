@@ -3,7 +3,7 @@
 }
 
 body {
-  width: 320px;
+  width: 340px;
   margin: 0;
   padding: 14px;
   font-family: "Segoe UI", Cantarell, system-ui, sans-serif;
@@ -45,7 +45,7 @@ h1 {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 12px 0 8px;
+  margin: 11px 0 8px;
   cursor: pointer;
 }
 
@@ -55,10 +55,189 @@ h1 {
   height: 15px;
 }
 
-.hint {
-  margin: 0 0 12px;
+.media-section {
+  margin: 10px 0 12px;
+  padding: 10px;
+  border: 1px solid #dde2ea;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.media-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.media-header h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #364152;
+  text-transform: uppercase;
+}
+
+.icon-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 4px;
+}
+
+.page-download-btn {
+  width: 100%;
+  height: auto;
+  min-height: 38px;
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  border: 1px solid #1468d4;
+  border-radius: 5px;
+  background: #1468d4;
+  color: #ffffff;
+  text-align: left;
+}
+
+.page-download-btn:hover {
+  border-color: #0f56b3;
+  background: #0f56b3;
+}
+
+.page-download-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.page-download-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.page-download-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.media-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid #e5eaf1;
+  border-radius: 5px;
+  background: #f8fafc;
+}
+
+.media-item-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.media-item-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 2px;
+}
+
+.format-pill {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #0f4c9c;
+  background: #dbe9fd;
+}
+
+.format-pill.master {
+  color: #14532d;
+  background: #dcfce7;
+}
+
+.format-pill.paired {
+  color: #4c1d95;
+  background: #ede9fe;
+}
+
+.media-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1e2733;
+}
+
+.media-item-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.media-dl-btn {
+  flex-shrink: 0;
+  height: 25px;
+  padding: 0 9px;
   font-size: 11.5px;
-  line-height: 1.5;
+  font-weight: 600;
+  border-color: #1468d4;
+  background: #ffffff;
+  color: #1468d4;
+}
+
+.media-dl-btn:hover {
+  background: #dbe9fd;
+}
+
+.media-dl-btn.sent {
+  border-color: #1a7f47;
+  color: #1a7f47;
+  background: #ecfdf5;
+}
+
+.media-dl-btn.failed {
+  border-color: #bd2f2f;
+  color: #bd2f2f;
+  background: #fef2f2;
+}
+
+.media-empty {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #6f7a8b;
+}
+
+.media-error {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: #bd2f2f;
+}
+
+.hint {
+  margin: 0 0 11px;
+  font-size: 11.5px;
+  line-height: 1.45;
   color: #6f7a8b;
 }
 
@@ -112,6 +291,11 @@ button {
 button:hover {
   border-color: #9bbce8;
   background: #dbe9fd;
+}
+
+button:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 
 button.primary {

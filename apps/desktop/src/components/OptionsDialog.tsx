@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -28,7 +28,6 @@ export function OptionsDialog({
   onSave,
   onSettingsImported,
   onPreviewTheme,
-  onOpenUpdateManager,
   engineVersion,
 }: {
   open: boolean;
@@ -37,7 +36,6 @@ export function OptionsDialog({
   onSave: (settings: Settings) => void;
   onSettingsImported?: (settings: Settings) => void;
   onPreviewTheme: (theme: Settings["theme"]) => void;
-  onOpenUpdateManager?: () => void;
   engineVersion?: string;
 }) {
   const safeSettings: Settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
@@ -51,9 +49,12 @@ export function OptionsDialog({
   const [hostInstalled, setHostInstalled] = useState<boolean | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open || wasOpen) return;
     const currentSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
     setDraft(currentSettings);
     setSpeedKb(Math.round((currentSettings.speedLimit || 0) / 1024));
@@ -63,9 +64,6 @@ export function OptionsDialog({
     invoke<boolean>("check_browser_integration")
       .then(setHostInstalled)
       .catch(() => setHostInstalled(false));
-    // Intentionally reset only when the dialog opens; theme previews update
-    // the parent settings object while the user is editing.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, settings]);
 
   useEffect(() => {
@@ -408,9 +406,9 @@ export function OptionsDialog({
             <section className="option-section">
               <h3>Media backend</h3>
               <p className="option-note">
-                NextDM uses its own segmented engine for direct files, HLS and DASH streams. Site media
-                (YouTube, Facebook and similar) is handled by <code>yt-dlp</code>, which keeps extraction
-                reliable as sites change.
+                NextDM uses its multi-connection segmented engine for direct HTTP/HTTPS files. HLS/DASH
+                streams and site media (YouTube, Bilibili, Facebook, Instagram, X, TikTok, Vimeo, Reddit
+                and more) are handled by <code>yt-dlp</code> and merged with <code>ffmpeg</code>.
               </p>
               <div className="option-row">
                 <span>yt-dlp status</span>
@@ -533,16 +531,16 @@ export function OptionsDialog({
                       <button
                         className="secondary-button compact"
                         onClick={openExtFolder}
-                        title="Open folder containing ready-to-upload store packages and unpacked extension"
+                        title="Open folder containing Chromium extension packages and unpacked files"
                       >
                         <Icon name="folder" size={13} /> Extensions Folder
                       </button>
                       <button
                         className="secondary-button compact"
-                        onClick={() => openExternalUrl("https://chrome.google.com/webstore/devconsole")}
-                        title="Upload nextdm-chrome-webstore.zip to Chrome Web Store"
+                        onClick={() => openExternalUrl("https://github.com/mahabubaabir/nextdm/releases")}
+                        title="Download Chromium extension packages from GitHub Releases"
                       >
-                        <Icon name="external" size={13} /> Developer Dashboard
+                        <Icon name="external" size={13} /> Extension Releases
                       </button>
                     </div>
                   </div>
@@ -683,7 +681,7 @@ export function OptionsDialog({
 
           {tab === "advanced" ? (
             <section className="option-section">
-              <AboutView engineVersion={engineVersion || "0.2.3"} onOpenUpdateManager={onOpenUpdateManager} />
+              <AboutView engineVersion={engineVersion || "0.2.6"} />
             </section>
           ) : null}
         </div>

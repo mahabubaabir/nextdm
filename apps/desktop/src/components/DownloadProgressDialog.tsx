@@ -27,6 +27,8 @@ const SEGMENT_COLORS = [
 export function DownloadProgressDialog({
   open,
   download,
+  globalSpeedLimit = 0,
+  onSpeedLimitChange,
   onClose,
   onPause,
   onResume,
@@ -34,14 +36,22 @@ export function DownloadProgressDialog({
 }: {
   open: boolean;
   download: DownloadInfo | null;
+  globalSpeedLimit?: number;
+  onSpeedLimitChange?: (bytesPerSecond: number) => void;
   onClose: () => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
 }) {
   const [segments, setSegments] = useState<Segment[]>([]);
-  const [speedLimit, setSpeedLimit] = useState(0);
+  const [speedLimit, setSpeedLimit] = useState(globalSpeedLimit);
   const [showSegmentTable, setShowSegmentTable] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setSpeedLimit(globalSpeedLimit);
+    }
+  }, [open, globalSpeedLimit]);
 
   // Poll segments periodically while open and downloading
   useEffect(() => {
@@ -81,12 +91,16 @@ export function DownloadProgressDialog({
 
   const handleApplySpeedLimit = async (limit: number) => {
     setSpeedLimit(limit);
+    onSpeedLimitChange?.(limit);
     try {
       await invoke("set_speed_limit", { bytesPerSecond: limit });
     } catch {
       /* ignore */
     }
   };
+
+  const presetSpeedLimits = [0, 512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024];
+  const hasCustomSpeedLimit = speedLimit > 0 && !presetSpeedLimits.includes(speedLimit);
 
   return (
     <Modal
@@ -97,7 +111,7 @@ export function DownloadProgressDialog({
       footer={
         <div style={{ display: "flex", gap: "8px", width: "100%", justifyContent: "space-between", alignItems: "center" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
-            <span style={{ color: "var(--text-muted, #888)" }}>Speed limiter:</span>
+            <span style={{ color: "var(--text-muted, #888)" }}>Global speed limit:</span>
             <select
               className="input"
               value={speedLimit}
@@ -110,6 +124,9 @@ export function DownloadProgressDialog({
               <option value={2 * 1024 * 1024}>2 MB/s</option>
               <option value={5 * 1024 * 1024}>5 MB/s</option>
               <option value={10 * 1024 * 1024}>10 MB/s</option>
+              {hasCustomSpeedLimit && (
+                <option value={speedLimit}>{formatBytes(speedLimit)}/s</option>
+              )}
             </select>
           </div>
 
@@ -119,11 +136,12 @@ export function DownloadProgressDialog({
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => onPause(download.id)}
+                title={download.media ? "Stops the active yt-dlp transfer (cannot resume mid-stream)" : "Pause download"}
               >
-                <Icon name="pause" size={14} /> Pause
+                <Icon name="pause" size={14} /> {download.media ? "Stop" : "Pause"}
               </button>
             )}
-            {isPaused && (
+            {isPaused && !download.media && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -314,7 +332,7 @@ export function DownloadProgressDialog({
               <div
                 style={{
                   height: "100%",
-                  width: `${percent}%`,
+                  width: `${percent ?? 0}%`,
                   background: "#3b82f6",
                   transition: "width 0.3s ease",
                 }}

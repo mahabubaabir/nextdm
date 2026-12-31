@@ -24,6 +24,46 @@ use tracing::info;
 struct AppState {
     engine: Engine,
     quitting: AtomicBool,
+    pending_media_grabs: std::sync::Mutex<Vec<Value>>,
+    media_cancel:
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, tokio::sync::oneshot::Sender<()>>>,
+}
+
+const MAX_PENDING_MEDIA_GRABS: usize = 20;
+
+pub(crate) fn queue_media_grab(app: &tauri::AppHandle, payload: Value) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut pending = state
+            .pending_media_grabs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.len() >= MAX_PENDING_MEDIA_GRABS {
+            let overflow = pending.len() + 1 - MAX_PENDING_MEDIA_GRABS;
+            pending.drain(0..overflow);
+        }
+        pending.push(payload.clone());
+    }
+    let _ = app.emit("browser://media_grab", payload);
+}
+
+fn trigger_media_cancel(state: &AppState, id: uuid::Uuid) {
+    let sender = state
+        .media_cancel
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+    if let Some(tx) = sender {
+        let _ = tx.send(());
+    }
+}
+
+#[tauri::command]
+fn take_pending_media_grabs(state: State<'_, AppState>) -> Vec<Value> {
+    let mut pending = state
+        .pending_media_grabs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *pending)
 }
 
 fn error_string(error: impl std::fmt::Display) -> String {
@@ -58,7 +98,9 @@ async fn start_download(state: State<'_, AppState>, id: String) -> Result<(), St
 #[tauri::command]
 async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let id = uuid::Uuid::parse_str(&id).map_err(error_string)?;
-    state.engine.pause(id).map_err(error_string)
+    let result = state.engine.pause(id).map_err(error_string);
+    trigger_media_cancel(&state, id);
+    result
 }
 
 #[tauri::command]
@@ -70,7 +112,9 @@ async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), S
 #[tauri::command]
 async fn cancel_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let id = uuid::Uuid::parse_str(&id).map_err(error_string)?;
-    state.engine.cancel(id).map_err(error_string)
+    let result = state.engine.cancel(id).map_err(error_string);
+    trigger_media_cancel(&state, id);
+    result
 }
 
 #[tauri::command]
@@ -151,128 +195,16 @@ fn import_settings_json(state: State<'_, AppState>, json: String) -> Result<(), 
         return Err("JSON does not contain a valid settings object".to_string());
     };
 
-    for (k, v) in settings_obj {
-        let _ = state.engine.set_setting(k, v.clone());
-        if k == "speed_limit" {
-            if let Some(limit) = v.as_u64() {
-                let _ = state.engine.set_speed_limit((limit > 0).then_some(limit));
-            }
-        } else if k == "max_connections" {
-            if let Some(conns) = v.as_u64() {
-                let _ = state.engine.set_max_connections(conns as usize);
-            }
-        } else if k == "default_dir" {
-            if let Some(dir) = v.as_str() {
-                let _ = state.engine.set_default_dir(PathBuf::from(dir));
-            }
-        }
-    }
-    Ok(())
+    let settings = settings_obj
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    state.engine.import_settings(settings).map_err(error_string)
 }
 
 #[tauri::command]
 async fn install_yt_dlp_cmd() -> Result<String, String> {
     nextdm_media::install_yt_dlp().await
-}
-
-#[tauri::command]
-async fn launch_package_installer(version: Option<String>) -> Result<String, String> {
-    let ver = version
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
-        .trim()
-        .trim_start_matches('v')
-        .to_string();
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-
-    // Only reuse a package that matches the requested version exactly.
-    // Older `NextDM_*.deb` files must not be installed by accident.
-    let exact_names = [
-        format!("NextDM_{ver}_amd64.deb"),
-        format!("next-dm_{ver}_amd64.deb"),
-        format!("next-dm_{ver}-1_amd64.deb"),
-    ];
-    let mut candidate = None;
-    for directory in [
-        std::path::PathBuf::from(&home).join("Downloads"),
-        std::path::PathBuf::from(&home)
-            .join("Downloads")
-            .join("Programs"),
-    ] {
-        for name in &exact_names {
-            let path = directory.join(name);
-            if path.is_file() {
-                candidate = Some(path);
-                break;
-            }
-        }
-        if candidate.is_some() {
-            break;
-        }
-    }
-
-    let candidate = match candidate {
-        Some(path) => path,
-        None => {
-            let tmp_deb = std::path::PathBuf::from(format!("/tmp/NextDM_{ver}_amd64.deb"));
-            let _ = std::fs::remove_file(&tmp_deb);
-            let url = format!(
-                "https://github.com/mahabubaabir/nextdm/releases/download/v{ver}/NextDM_{ver}_amd64.deb"
-            );
-            let status = std::process::Command::new("curl")
-                .args(["-fL", "--retry", "2", &url, "-o"])
-                .arg(&tmp_deb)
-                .status()
-                .map_err(|e| format!("Failed to download update: {e}"))?;
-            if !status.success() {
-                return Err(format!(
-                    "Failed to download NextDM v{ver} from GitHub Releases"
-                ));
-            }
-            tmp_deb
-        }
-    };
-
-    // Never hand an empty file or an HTML error page to the package installer.
-    let metadata =
-        std::fs::metadata(&candidate).map_err(|e| format!("Update package is missing: {e}"))?;
-    if metadata.len() < 1024 {
-        let _ = std::fs::remove_file(&candidate);
-        return Err("Downloaded update package is empty or invalid".into());
-    }
-    let is_deb = {
-        use std::io::Read;
-        let mut magic = [0u8; 8];
-        std::fs::File::open(&candidate)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .map(|_| &magic[..4] == b"!<ar")
-            .unwrap_or(false)
-    };
-    if !is_deb {
-        let _ = std::fs::remove_file(&candidate);
-        return Err("Downloaded update package is not a valid .deb file".into());
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if std::path::Path::new("/usr/bin/captain").exists() {
-            std::process::Command::new("/usr/bin/captain")
-                .arg(&candidate)
-                .spawn()
-                .map_err(|e| format!("Failed to launch Linux Mint package installer: {e}"))?;
-            Ok(format!("Opened {}", candidate.display()))
-        } else {
-            std::process::Command::new("xdg-open")
-                .arg(&candidate)
-                .spawn()
-                .map_err(|e| format!("Failed to open package: {e}"))?;
-            Ok(format!("Opened {}", candidate.display()))
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(format!("Downloaded {}", candidate.display()))
-    }
 }
 
 #[tauri::command]
@@ -352,8 +284,22 @@ fn reveal_path(path: String) -> Result<(), String> {
 async fn probe_url(
     state: State<'_, AppState>,
     url: String,
+    cookies: Option<String>,
+    referrer: Option<String>,
+    user_agent: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
 ) -> Result<nextdm_engine::ProbeResult, String> {
-    state.engine.probe_url(&url).await.map_err(error_string)
+    let hdrs = ipc::merge_request_headers(
+        headers.unwrap_or_default(),
+        user_agent.as_deref(),
+        referrer.as_deref(),
+        cookies.as_deref(),
+    );
+    state
+        .engine
+        .probe_url_with_headers(&url, &hdrs)
+        .await
+        .map_err(error_string)
 }
 
 #[tauri::command]
@@ -371,8 +317,32 @@ async fn yt_dlp_available() -> bool {
 }
 
 #[tauri::command]
-async fn media_probe(url: String, cookies: Option<String>) -> Result<MediaInfo, String> {
-    ytdlp::probe(&url, cookies.as_deref())
+async fn ffmpeg_available() -> bool {
+    nextdm_media::ffmpeg_available().await
+}
+
+#[tauri::command]
+async fn media_probe(
+    url: String,
+    cookies: Option<String>,
+    cookie_entries: Option<Vec<nextdm_browser_host::protocol::CookieEntry>>,
+    referrer: Option<String>,
+    user_agent: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    media_audio_url: Option<String>,
+    playlist_body: Option<String>,
+) -> Result<MediaInfo, String> {
+    let opts = ipc::build_media_request_options(
+        cookies,
+        cookie_entries.unwrap_or_default(),
+        referrer,
+        user_agent,
+        headers.unwrap_or_default(),
+        media_audio_url,
+        playlist_body,
+        None,
+    );
+    ytdlp::probe_with_options(&url, &opts)
         .await
         .map_err(error_string)
 }
@@ -387,8 +357,15 @@ async fn media_download(
     file_stem: Option<String>,
     expected_size: Option<u64>,
     cookies: Option<String>,
+    cookie_entries: Option<Vec<nextdm_browser_host::protocol::CookieEntry>>,
+    referrer: Option<String>,
+    user_agent: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
     format_kind: Option<String>,
     extension: Option<String>,
+    format_has_audio: Option<bool>,
+    media_audio_url: Option<String>,
+    playlist_body: Option<String>,
 ) -> Result<DownloadInfo, String> {
     let audio_only = format_kind
         .as_deref()
@@ -466,9 +443,24 @@ async fn media_download(
     let engine = state.engine.clone();
     let app_handle = app.clone();
     let target_url = url.clone();
-    let download_cookies = cookies;
+    let request_opts = ipc::build_media_request_options(
+        cookies,
+        cookie_entries.unwrap_or_default(),
+        referrer,
+        user_agent,
+        headers.unwrap_or_default(),
+        media_audio_url,
+        playlist_body,
+        format_has_audio,
+    );
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    state
+        .media_cancel
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(download_id, cancel_tx);
 
-    // 2. Spawn the background download with live progress streaming
+    // 2. Spawn the background download with live progress streaming and cancellation
     tauri::async_runtime::spawn(async move {
         let callback_engine = engine.clone();
 
@@ -480,17 +472,27 @@ async fn media_download(
                 callback_engine.update_media_progress(download_id, downloaded, total, speed, eta);
         };
 
-        match ytdlp::download_media_with_progress(
+        let outcome = ytdlp::download_media_with_options(
             &target_url,
             format_id.as_deref(),
             &directory,
             file_stem.as_deref(),
-            download_cookies.as_deref(),
+            &request_opts,
             audio_only,
+            Some(cancel_rx),
             progress_cb,
         )
-        .await
-        {
+        .await;
+
+        if let Some(app_state) = app_handle.try_state::<AppState>() {
+            app_state
+                .media_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&download_id);
+        }
+
+        match outcome {
             Ok(path) => match engine.complete_media_download(download_id, path) {
                 Ok(completed_info) => {
                     let _ = app_handle.emit(
@@ -506,13 +508,15 @@ async fn media_download(
                     let _ = engine.fail_media_download(download_id, err.to_string());
                 }
             },
+            Err(ytdlp::MediaError::Cancelled) => {}
             Err(err) => {
                 let error_msg = err.to_string();
-                let was_active = engine
-                    .get(download_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|item| item.status != nextdm_engine::DownloadStatus::Cancelled);
+                let was_active = engine.get(download_id).ok().flatten().is_some_and(|item| {
+                    !matches!(
+                        item.status,
+                        DownloadStatus::Cancelled | DownloadStatus::Paused
+                    )
+                });
                 let _ = engine.fail_media_download(download_id, error_msg.clone());
                 if was_active {
                     let _ = app_handle.emit(
@@ -777,6 +781,8 @@ pub fn run() {
             app.manage(AppState {
                 engine: engine.clone(),
                 quitting: AtomicBool::new(false),
+                pending_media_grabs: std::sync::Mutex::new(Vec::new()),
+                media_cancel: std::sync::Mutex::new(std::collections::HashMap::new()),
             });
 
             build_tray(app)?;
@@ -882,6 +888,8 @@ pub fn run() {
             open_path,
             reveal_path,
             yt_dlp_available,
+            ffmpeg_available,
+            take_pending_media_grabs,
             media_probe,
             media_download,
             probe_url,
@@ -896,7 +904,6 @@ pub fn run() {
             export_settings_json,
             import_settings_json,
             install_yt_dlp_cmd,
-            launch_package_installer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NextDM");

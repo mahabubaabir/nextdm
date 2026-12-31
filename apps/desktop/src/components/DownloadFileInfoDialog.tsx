@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Modal } from "./Modal";
@@ -36,13 +36,9 @@ export function DownloadFileInfoDialog({
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const initialProbeDone = useRef(false);
 
   useEffect(() => {
-    if (!open) {
-      initialProbeDone.current = false;
-      return;
-    }
+    if (!open) return;
     setUrl(initialUrl);
     setDirectory(defaultDir);
     setConnections(Math.max(1, Math.min(16, maxConnections)));
@@ -169,7 +165,7 @@ export function DownloadFileInfoDialog({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-        {probeResult?.contentType?.toLowerCase().startsWith("text/html") && /\.(mp4|mkv|webm|avi|mov|flv|wmv|ts|m4v|mp3|m4a|aac|wav|flac|ogg)$/i.test(fileName) && (
+        {probeResult?.contentType?.toLowerCase().startsWith("text/html") && /\.(mp4|mkv|webm|avi|mov|flv|wmv|ts|m4v|3gp|mp3|m4a|aac|wav|flac|ogg|opus|m3u8|mpd|m4s|zip|rar|7z|deb|rpm|exe|msi|pdf)$/i.test(fileName) && (
           <div
             style={{
               padding: "10px 12px",
@@ -306,7 +302,13 @@ export function DownloadFileInfoDialog({
                 const newCat = e.target.value;
                 setCategory(newCat);
                 if (categoryRouting) {
-                  setDirectory((prev) => joinCategoryPath(prev || defaultDir, newCat));
+                  setDirectory((prev) =>
+                    joinCategoryPath(prev || defaultDir, newCat, {
+                      categoryRouting,
+                      replaceCategory: category,
+                      knownBaseDir: defaultDir,
+                    }),
+                  );
                 }
               }}
               style={{ width: "100%", height: "34px" }}

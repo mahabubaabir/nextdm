@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NextDM Integration",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Hand downloads from your browser to NextDM.",
   "browser_specific_settings": {
     "gecko": {
@@ -21,7 +21,9 @@
     "storage",
     "contextMenus",
     "tabs",
-    "webRequest"
+    "webRequest",
+    "webRequestBlocking",
+    "alarms"
   ],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [
@@ -29,7 +31,8 @@
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"],
       "css": ["content.css"],
-      "run_at": "document_end"
+      "run_at": "document_end",
+      "all_frames": true
     }
   ],
   "background": {

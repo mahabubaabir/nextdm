@@ -3,6 +3,7 @@
 //! A small local HTTP server supports (or deliberately ignores) range
 //! requests, so the tests exercise real sockets rather than mocks.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,6 +174,59 @@ fn config(temp: &tempfile::TempDir) -> EngineConfig {
     EngineConfig::new(temp.path().join("data"), temp.path().join("downloads"))
 }
 
+#[test]
+fn settings_import_rejects_invalid_values_without_partial_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::new(config(&temp)).unwrap();
+    let new_directory = temp.path().join("must-not-be-created");
+    engine
+        .set_setting("theme", serde_json::json!("classic"))
+        .unwrap();
+
+    let settings = BTreeMap::from([
+        ("theme".to_string(), serde_json::json!("dark")),
+        ("max_connections".to_string(), serde_json::json!("many")),
+        (
+            "default_dir".to_string(),
+            serde_json::json!(new_directory.to_string_lossy().to_string()),
+        ),
+    ]);
+    let error = engine.import_settings(settings).unwrap_err();
+
+    assert!(error.to_string().contains("max_connections"));
+    assert_eq!(
+        engine.setting("theme").unwrap(),
+        Some(serde_json::json!("classic"))
+    );
+    assert!(!new_directory.exists());
+}
+
+#[test]
+fn settings_import_applies_runtime_values_after_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::new(config(&temp)).unwrap();
+    let new_directory = temp.path().join("restored-downloads");
+    let settings = BTreeMap::from([
+        ("theme".to_string(), serde_json::json!("dark")),
+        ("speed_limit".to_string(), serde_json::json!(0)),
+        ("max_connections".to_string(), serde_json::json!(64)),
+        (
+            "default_dir".to_string(),
+            serde_json::json!(new_directory.to_string_lossy().to_string()),
+        ),
+    ]);
+
+    engine.import_settings(settings).unwrap();
+
+    assert_eq!(engine.speed_limit(), None);
+    assert_eq!(engine.max_connections(), 32);
+    assert_eq!(engine.default_dir(), new_directory);
+    assert_eq!(
+        engine.setting("max_connections").unwrap(),
+        Some(serde_json::json!(32))
+    );
+}
+
 async fn wait_for_status(
     engine: &Engine,
     id: Uuid,
@@ -296,6 +350,21 @@ async fn falls_back_for_servers_without_ranges() {
     assert!(!info.resumable);
     let info = wait_for_status(&engine, info.id, DownloadStatus::Completed, 20).await;
     assert_eq!(std::fs::read(&info.path).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_response_chunks_larger_than_the_speed_limit() {
+    let data = payload(16 * 1024);
+    let url = spawn_server(ServerConfig::new(data.clone(), true)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine_config = config(&temp);
+    engine_config.speed_limit = Some(8 * 1024);
+    let engine = Engine::new(engine_config).unwrap();
+
+    let info = engine.add(DownloadSpec::new(url)).await.unwrap();
+    let completed = wait_for_status(&engine, info.id, DownloadStatus::Completed, 5).await;
+
+    assert_eq!(std::fs::read(completed.path).unwrap(), data);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -432,9 +501,11 @@ async fn removed_or_cancelled_media_download_is_not_resurrected() {
         )
         .unwrap();
     engine.remove(removed.id, false).unwrap();
-    assert!(engine
-        .complete_media_download(removed.id, finished_file.clone())
-        .is_err());
+    assert!(
+        engine
+            .complete_media_download(removed.id, finished_file.clone())
+            .is_err()
+    );
     assert!(engine.get(removed.id).unwrap().is_none());
 
     // Cancelled media job must stay Cancelled even if progress/failure/completion callbacks fire later.
@@ -453,9 +524,11 @@ async fn removed_or_cancelled_media_download_is_not_resurrected() {
     engine
         .fail_media_download(cancelled.id, "process killed".to_string())
         .unwrap();
-    assert!(engine
-        .complete_media_download(cancelled.id, finished_file)
-        .is_err());
+    assert!(
+        engine
+            .complete_media_download(cancelled.id, finished_file)
+            .is_err()
+    );
     assert_eq!(
         engine.get(cancelled.id).unwrap().unwrap().status,
         DownloadStatus::Cancelled
@@ -487,4 +560,357 @@ async fn range_rejected_origin_falls_back_to_plain_get() {
         assert!(Instant::now() < deadline, "timed out: {current:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+async fn read_http_headers(
+    socket: &mut tokio::net::TcpStream,
+) -> std::io::Result<Vec<(String, String)>> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let read = socket.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(Vec::new());
+        }
+        request.extend_from_slice(&buffer[..read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        if request.len() > 64 * 1024 {
+            return Ok(Vec::new());
+        }
+    }
+
+    let text = String::from_utf8_lossy(&request);
+    Ok(text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_accepts_wider_206_and_sanitizes_headers() {
+    let data = Arc::new(payload(4096));
+    let observed = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server_data = data.clone();
+    let server_observed = observed.clone();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let headers = read_http_headers(&mut socket).await.unwrap_or_default();
+            *server_observed.lock() = headers;
+            let total = server_data.len();
+            let slice = &server_data[..1024];
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Range: bytes 0-1023/{total}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(slice).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::new(config(&temp)).unwrap();
+    let headers = BTreeMap::from([
+        ("Host".to_string(), "spoofed.example".to_string()),
+        ("Range".to_string(), "bytes=10-20".to_string()),
+        ("If-None-Match".to_string(), "\"abc\"".to_string()),
+        ("Cookie".to_string(), "a=1".to_string()),
+        ("cookie".to_string(), "b=2".to_string()),
+        (
+            "Referer".to_string(),
+            "https://origin.example/page".to_string(),
+        ),
+    ]);
+
+    let result = engine
+        .probe_url_with_headers(&format!("http://{address}/wide.bin"), &headers)
+        .await
+        .unwrap();
+    assert!(result.resumable);
+    assert_eq!(result.total_size, Some(data.len() as u64));
+
+    let seen = observed.lock().clone();
+    assert!(
+        seen.iter().any(|(k, v)| k == "range" && v == "bytes=0-0"),
+        "expected probe range to stay bytes=0-0, got {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, v)| k == "host" && v == &address.to_string()),
+        "expected real Host header, got {seen:?}"
+    );
+    assert!(!seen.iter().any(|(k, _)| k == "if-none-match"));
+    let cookie_headers: Vec<&str> = seen
+        .iter()
+        .filter(|(k, _)| k == "cookie")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(cookie_headers, vec!["b=2"]);
+    assert!(
+        seen.iter()
+            .any(|(k, v)| k == "referer" && v == "https://origin.example/page")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejects_html_served_for_zip_and_streaming_files() {
+    let body = b"<!DOCTYPE html><html>login</html>".to_vec();
+    let url = spawn_server(ServerConfig::new(body, false).html_for_full_body()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::new(config(&temp)).unwrap();
+
+    for name in ["archive.zip", "chunk.m4s", "playlist.m3u8"] {
+        let mut spec = DownloadSpec::new(url.clone());
+        spec.file_name = Some(name.to_string());
+        let info = engine.add(spec).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = engine.get(info.id).unwrap().unwrap();
+            if current.status == DownloadStatus::Error {
+                assert!(
+                    current
+                        .error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("HTML webpage"),
+                    "unexpected error for {name}: {:?}",
+                    current.error
+                );
+                break;
+            }
+            if current.status == DownloadStatus::Completed {
+                panic!("HTML page was saved as {name}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out for {name}: {current:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_429_with_retry_after_and_completes() {
+    let data = Arc::new(payload(64 * 1024));
+    let full_requests = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server_data = data.clone();
+    let server_full_requests = full_requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let data = server_data.clone();
+            let full_requests = server_full_requests.clone();
+            tokio::spawn(async move {
+                let headers = read_http_headers(&mut socket).await.unwrap_or_default();
+                let is_probe = headers
+                    .iter()
+                    .any(|(k, v)| k == "range" && v == "bytes=0-0");
+                let head = if is_probe {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    )
+                } else {
+                    let count = full_requests.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        )
+                    }
+                };
+                let _ = socket.write_all(head.as_bytes()).await;
+                if head.starts_with("HTTP/1.1 200 OK") {
+                    let _ = socket.write_all(&data).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::new(config(&temp)).unwrap();
+    let mut spec = DownloadSpec::new(format!("http://{address}/throttled.bin"));
+    spec.file_name = Some("throttled.bin".to_string());
+    let info = engine.add(spec).await.unwrap();
+    let completed = wait_for_status(&engine, info.id, DownloadStatus::Completed, 10).await;
+    assert_eq!(std::fs::read(completed.path).unwrap(), *data);
+    assert!(full_requests.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ranged_200_response_falls_back_to_single_stream() {
+    let data = Arc::new(payload(4 * 1024 * 1024));
+    let non_ranged_requests = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server_data = data.clone();
+    let server_non_ranged = non_ranged_requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let data = server_data.clone();
+            let non_ranged = server_non_ranged.clone();
+            tokio::spawn(async move {
+                let headers = read_http_headers(&mut socket).await.unwrap_or_default();
+                let range = headers
+                    .iter()
+                    .find(|(k, _)| k == "range")
+                    .map(|(_, v)| v.as_str());
+                match range {
+                    Some("bytes=0-0") => {
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Type: application/octet-stream\r\n\
+                             Content-Range: bytes 0-0/{}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&data[..1]).await;
+                    }
+                    Some(_) => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&data).await;
+                    }
+                    None => {
+                        non_ranged.fetch_add(1, Ordering::SeqCst);
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&data).await;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine_config = config(&temp);
+    engine_config.chunk_size = 1024 * 1024;
+    let engine = Engine::new(engine_config).unwrap();
+    let mut spec = DownloadSpec::new(format!("http://{address}/fallback200.bin"));
+    spec.max_connections = Some(4);
+    let info = engine.add(spec).await.unwrap();
+    assert!(info.resumable);
+    let completed = wait_for_status(&engine, info.id, DownloadStatus::Completed, 20).await;
+    assert_eq!(std::fs::read(completed.path).unwrap(), *data);
+    assert!(!completed.resumable);
+    assert!(non_ranged_requests.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_use_final_url_without_leaking_cross_host_credentials() {
+    let data = Arc::new(payload(4 * 1024 * 1024));
+    let cdn_leaked = Arc::new(AtomicUsize::new(0));
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr: SocketAddr = cdn_listener.local_addr().unwrap();
+    let cdn_data = data.clone();
+    let cdn_leaked_srv = cdn_leaked.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = cdn_listener.accept().await else {
+                break;
+            };
+            let data = cdn_data.clone();
+            let leaked = cdn_leaked_srv.clone();
+            tokio::spawn(async move {
+                let headers = read_http_headers(&mut socket).await.unwrap_or_default();
+                if headers
+                    .iter()
+                    .any(|(k, _)| k == "cookie" || k == "authorization")
+                {
+                    leaked.fetch_add(1, Ordering::SeqCst);
+                }
+                let range = headers
+                    .iter()
+                    .find(|(k, _)| k == "range")
+                    .and_then(|(_, v)| parse_range(v));
+                let total = data.len() as u64;
+                if let Some((start, end)) = range {
+                    let end = end.unwrap_or(total - 1).min(total - 1);
+                    let body = &data[start as usize..=end as usize];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\
+                         Content-Range: bytes {start}-{end}/{total}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr: SocketAddr = origin_listener.local_addr().unwrap();
+    let origin_hits_srv = origin_hits.clone();
+    let target = format!("http://{cdn_addr}/payload.bin");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let hits = origin_hits_srv.clone();
+            let location = target.clone();
+            tokio::spawn(async move {
+                let _ = read_http_headers(&mut socket).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut engine_config = config(&temp);
+    engine_config.chunk_size = 1024 * 1024;
+    let engine = Engine::new(engine_config).unwrap();
+    let mut spec = DownloadSpec::new(format!("http://{origin_addr}/download"));
+    spec.cookies = Some("session=secret".to_string());
+    spec.headers
+        .insert("Authorization".to_string(), "Bearer secret".to_string());
+    spec.max_connections = Some(4);
+    let info = engine.add(spec).await.unwrap();
+    let completed = wait_for_status(&engine, info.id, DownloadStatus::Completed, 20).await;
+
+    assert_eq!(std::fs::read(completed.path).unwrap(), *data);
+    assert_eq!(
+        origin_hits.load(Ordering::SeqCst),
+        2,
+        "expected origin to serve only the add and start probes"
+    );
+    assert_eq!(
+        cdn_leaked.load(Ordering::SeqCst),
+        0,
+        "cross-host final_url must not receive origin Cookie/Authorization"
+    );
 }

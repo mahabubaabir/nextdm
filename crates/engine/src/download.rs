@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE,
+    RETRY_AFTER,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -69,50 +70,136 @@ impl SpeedLimiter {
 
     /// Wait until `bytes` may be transferred. Returns immediately when unlimited.
     pub async fn acquire(&self, bytes: u64) {
-        let rate = self.rate.load(Ordering::Relaxed);
-        if rate == 0 || bytes == 0 {
-            return;
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let granted = self
+                .acquire_up_to(remaining, None, None)
+                .await
+                .expect("uncontrolled limiter acquisition cannot be interrupted");
+            remaining -= granted;
+        }
+    }
+
+    async fn acquire_up_to(
+        &self,
+        bytes: u64,
+        pause: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<u64> {
+        if bytes == 0 {
+            return Ok(0);
         }
 
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(Error::Cancelled);
+            }
+            if pause.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(Error::Paused);
+            }
+
             let wait = {
                 let mut bucket = self.bucket.lock();
+                let rate = self.rate.load(Ordering::Relaxed);
+                if rate == 0 {
+                    return Ok(bytes);
+                }
+
                 let now = Instant::now();
                 let elapsed = now.duration_since(bucket.last).as_secs_f64();
                 bucket.last = now;
                 let capacity = rate as f64;
                 bucket.tokens = (bucket.tokens + elapsed * capacity).min(capacity);
 
-                if bucket.tokens >= bytes as f64 {
-                    bucket.tokens -= bytes as f64;
-                    return;
+                let target = bytes.min(rate) as f64;
+                if bucket.tokens >= target {
+                    bucket.tokens -= target;
+                    return Ok(target as u64);
                 }
 
-                let missing = bytes as f64 - bucket.tokens;
-                (missing / capacity).min(0.25)
+                // Poll for control changes while tokens refill. The request is
+                // capped at one bucket's capacity, so it can always complete.
+                let missing = target - bucket.tokens;
+                (missing / capacity).min(0.025)
             };
 
             tokio::time::sleep(Duration::from_secs_f64(wait.max(0.002))).await;
         }
     }
+
+    #[cfg(test)]
+    async fn acquire_all_with_control(
+        &self,
+        bytes: u64,
+        pause: &AtomicBool,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let granted = self
+                .acquire_up_to(remaining, Some(pause), Some(cancel))
+                .await?;
+            remaining -= granted;
+        }
+        Ok(())
+    }
 }
 
-/// Apply user supplied headers to a request, ignoring malformed entries.
+/// Return `true` for hop-by-hop, client-managed, or conditional headers that
+/// must never be forwarded from arbitrary caller/extension header maps.
+pub fn is_blocked_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "expect"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "range"
+            | "transfer-encoding"
+            | "content-type"
+            | "content-length"
+            | "content-encoding"
+            | "accept-encoding"
+    ) || lower.starts_with("if-")
+        || lower.starts_with("proxy-")
+}
+
+/// Sanitize and case-insensitively deduplicate request headers.
+/// Returned keys are lowercased so each header name appears at most once
+/// (last writer wins in input iteration order).
+pub fn sanitize_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut sanitized = BTreeMap::new();
+    for (name, value) in headers {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || is_blocked_header(trimmed_name) {
+            continue;
+        }
+        let Ok(header_name) = reqwest::header::HeaderName::from_bytes(trimmed_name.as_bytes())
+        else {
+            continue;
+        };
+        if reqwest::header::HeaderValue::from_str(value).is_err() {
+            continue;
+        }
+        sanitized.insert(header_name.as_str().to_string(), value.clone());
+    }
+    sanitized
+}
+
+/// Apply user supplied headers to a request, ignoring malformed, blocked, and
+/// duplicate (case-insensitive) entries.
 pub fn apply_headers(
     mut request: reqwest::RequestBuilder,
     headers: &BTreeMap<String, String>,
 ) -> reqwest::RequestBuilder {
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("range")
-            || name.eq_ignore_ascii_case("accept-encoding")
-            || name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("content-length")
-        {
-            continue;
-        }
+    for (name, value) in sanitize_headers(headers) {
         if let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_str(value),
+            reqwest::header::HeaderValue::from_str(&value),
         ) {
             request = request.header(name, value);
         }
@@ -141,12 +228,17 @@ pub async fn probe(
     }
 }
 
+fn parse_http_status_from_error(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("server responded with HTTP ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().ok()
+}
+
 fn should_retry_plain_probe(message: &str) -> bool {
-    message.contains("HTTP 400")
-        || message.contains("HTTP 403")
-        || message.contains("HTTP 405")
-        || message.contains("HTTP 416")
-        || message.contains("HTTP 501")
+    matches!(
+        parse_http_status_from_error(message),
+        Some(400 | 403 | 405 | 406 | 416 | 429 | 500 | 501 | 502 | 503)
+    )
 }
 
 async fn send_probe(
@@ -182,13 +274,13 @@ async fn send_probe(
 
     match status {
         StatusCode::PARTIAL_CONTENT => {
-            let (start, end, total) = content_range
+            let (start, _end, total) = content_range
                 .as_deref()
                 .and_then(parse_content_range)
                 .ok_or_else(|| {
                     Error::Server("server sent 206 without a valid Content-Range".into())
                 })?;
-            if start != Some(0) || end != Some(0) {
+            if start != Some(0) {
                 return Err(Error::Server(
                     "server returned an unexpected range for the probe".into(),
                 ));
@@ -231,9 +323,18 @@ fn header_string(
         .map(ToOwned::to_owned)
 }
 
-/// Parse `bytes start-end/total`, `bytes start-end/*` or `bytes * /total`.
+/// Parse `bytes start-end/total`, `bytes start-end/*` or `bytes */total`.
 fn parse_content_range(value: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    let value = value.trim().strip_prefix("bytes")?.trim();
+    let trimmed = value.trim();
+    let prefix = trimmed.get(..5)?;
+    if !prefix.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let after_unit = trimmed.get(5..)?;
+    if !after_unit.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let value = after_unit.trim();
     let (range, total) = value.split_once('/')?;
     let total = if total.trim() == "*" {
         None
@@ -287,26 +388,181 @@ pub struct TransferContext<'a> {
     pub segments: &'a Mutex<Vec<Segment>>,
 }
 
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct AttemptFailure {
+    error: Error,
+    retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    fn from_error(error: Error, retry_after: Option<Duration>) -> Self {
+        Self { error, retry_after }
+    }
+
+    fn server(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            error: Error::Server(message.into()),
+            retry_after,
+        }
+    }
+}
+
+impl From<Error> for AttemptFailure {
+    fn from(error: Error) -> Self {
+        Self::from_error(error, None)
+    }
+}
+
+impl From<reqwest::Error> for AttemptFailure {
+    fn from(error: reqwest::Error) -> Self {
+        Self::from_error(Error::Http(error), None)
+    }
+}
+
+impl From<std::io::Error> for AttemptFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::from_error(Error::Io(error), None)
+    }
+}
+
+enum TransferOutcome {
+    Complete,
+    FallbackSingleStream,
+}
+
+enum WorkerOutcome {
+    Complete,
+    FallbackSingleStream,
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let secs = value.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+async fn sleep_interruptible(
+    duration: Duration,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if pause.load(Ordering::Relaxed) {
+            return Err(Error::Paused);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+    }
+}
+
 /// Run all segments with at most `max_connections` concurrent workers.
 pub async fn run_segments(ctx: &TransferContext<'_>, max_connections: usize) -> Result<()> {
+    let fell_back = AtomicBool::new(false);
+    run_segments_tracking_fallback(ctx, max_connections, &fell_back).await
+}
+
+/// Run all segments, recording in `fell_back` when a ranged transfer falls
+/// back to a single non-ranged stream from offset 0.
+pub async fn run_segments_tracking_fallback(
+    ctx: &TransferContext<'_>,
+    max_connections: usize,
+    fell_back: &AtomicBool,
+) -> Result<()> {
     let count = ctx.segments.lock().len();
     if count == 0 {
         return Ok(());
     }
 
-    let concurrency = max_connections.clamp(1, 32).min(count);
-    let tasks = futures_util::stream::iter(0..count)
-        .map(|index| segment_worker(ctx, index))
-        .buffer_unordered(concurrency);
+    let abort_for_fallback = AtomicBool::new(false);
+    let mut needs_fallback = false;
+    {
+        let concurrency = max_connections.clamp(1, 32).min(count);
+        let tasks = futures_util::stream::iter(0..count)
+            .map(|index| segment_worker(ctx, index, &abort_for_fallback))
+            .buffer_unordered(concurrency);
 
-    futures_util::pin_mut!(tasks);
-    while let Some(result) = tasks.next().await {
-        result?;
+        futures_util::pin_mut!(tasks);
+        while let Some(result) = tasks.next().await {
+            match result {
+                Ok(WorkerOutcome::Complete) => {}
+                Ok(WorkerOutcome::FallbackSingleStream) => {
+                    needs_fallback = true;
+                    break;
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(Error::Paused) => return Err(Error::Paused),
+                Err(error) => {
+                    if abort_for_fallback.load(Ordering::Relaxed) {
+                        needs_fallback = true;
+                        break;
+                    }
+                    return Err(error);
+                }
+            }
+        }
     }
+
+    if !needs_fallback {
+        return Ok(());
+    }
+
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if ctx.pause.load(Ordering::Relaxed) {
+        return Err(Error::Paused);
+    }
+
+    fell_back.store(true, Ordering::Relaxed);
+    let total_end = {
+        let segments = ctx.segments.lock();
+        if segments.iter().any(|segment| segment.end.is_none()) {
+            None
+        } else {
+            segments.iter().filter_map(|segment| segment.end).max()
+        }
+    };
+    *ctx.segments.lock() = vec![Segment::new(0, total_end)];
+    ctx.downloaded.store(0, Ordering::SeqCst);
+
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(ctx.temp_path)
+        .await?;
+    file.set_len(0).await?;
+    drop(file);
+
+    let fallback_ctx = TransferContext {
+        client: ctx.client,
+        url: ctx.url,
+        headers: ctx.headers,
+        resumable: false,
+        temp_path: ctx.temp_path,
+        limiter: ctx.limiter,
+        pause: ctx.pause,
+        cancel: ctx.cancel,
+        downloaded: ctx.downloaded,
+        segments: ctx.segments,
+    };
+    let no_fallback = AtomicBool::new(false);
+    segment_worker(&fallback_ctx, 0, &no_fallback).await?;
     Ok(())
 }
 
-async fn segment_worker(ctx: &TransferContext<'_>, index: usize) -> Result<()> {
+async fn segment_worker(
+    ctx: &TransferContext<'_>,
+    index: usize,
+    abort_for_fallback: &AtomicBool,
+) -> Result<WorkerOutcome> {
     let mut attempts = 0u32;
     loop {
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -314,6 +570,9 @@ async fn segment_worker(ctx: &TransferContext<'_>, index: usize) -> Result<()> {
         }
         if ctx.pause.load(Ordering::Relaxed) {
             return Err(Error::Paused);
+        }
+        if abort_for_fallback.load(Ordering::Relaxed) {
+            return Ok(WorkerOutcome::FallbackSingleStream);
         }
 
         let (start, end, written) = {
@@ -326,13 +585,26 @@ async fn segment_worker(ctx: &TransferContext<'_>, index: usize) -> Result<()> {
             .map(|end| written > end.saturating_sub(start))
             .unwrap_or(false)
         {
-            return Ok(());
+            return Ok(WorkerOutcome::Complete);
         }
         match transfer_once(ctx, index, start, end, written).await {
-            Ok(()) => return Ok(()),
-            Err(Error::Paused) => return Err(Error::Paused),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(error) => {
+            Ok(TransferOutcome::Complete) => return Ok(WorkerOutcome::Complete),
+            Ok(TransferOutcome::FallbackSingleStream) => {
+                abort_for_fallback.store(true, Ordering::Relaxed);
+                return Ok(WorkerOutcome::FallbackSingleStream);
+            }
+            Err(AttemptFailure {
+                error: Error::Paused,
+                ..
+            }) => return Err(Error::Paused),
+            Err(AttemptFailure {
+                error: Error::Cancelled,
+                ..
+            }) => return Err(Error::Cancelled),
+            Err(AttemptFailure { error, retry_after }) => {
+                if abort_for_fallback.load(Ordering::Relaxed) {
+                    return Ok(WorkerOutcome::FallbackSingleStream);
+                }
                 if !ctx.resumable {
                     // The server cannot resume; rewind this segment before retrying.
                     let rewind = {
@@ -368,8 +640,9 @@ async fn segment_worker(ctx: &TransferContext<'_>, index: usize) -> Result<()> {
                     return Err(error);
                 }
 
-                let backoff = Duration::from_millis(400 * (1 << attempts.min(3)));
-                tokio::time::sleep(backoff).await;
+                let backoff = retry_after
+                    .unwrap_or_else(|| Duration::from_millis(400 * (1 << attempts.min(3))));
+                sleep_interruptible(backoff, ctx.pause, ctx.cancel).await?;
             }
         }
     }
@@ -378,7 +651,18 @@ async fn segment_worker(ctx: &TransferContext<'_>, index: usize) -> Result<()> {
 fn error_is_fatal(error: &Error) -> bool {
     match error {
         Error::Http(_) => false,
-        Error::Server(message) => message.starts_with("server responded with HTTP 4"),
+        Error::Server(message) => {
+            if message.starts_with("remote server returned an HTML webpage") {
+                return true;
+            }
+            if let Some(status) = parse_http_status_from_error(message) {
+                if matches!(status, 408 | 429) {
+                    return false;
+                }
+                return (400..500).contains(&status);
+            }
+            message.starts_with("server responded with HTTP 4")
+        }
         _ => true,
     }
 }
@@ -389,11 +673,11 @@ async fn transfer_once(
     start: u64,
     end: Option<u64>,
     written: u64,
-) -> Result<()> {
+) -> std::result::Result<TransferOutcome, AttemptFailure> {
     let expected = end.map(|end| end.saturating_sub(start) + 1);
     if let Some(expected) = expected {
         if written >= expected {
-            return Ok(());
+            return Ok(TransferOutcome::Complete);
         }
     }
 
@@ -414,18 +698,25 @@ async fn transfer_once(
             .map(|expected| written >= expected)
             .unwrap_or(false)
         {
-            return Ok(());
+            return Ok(TransferOutcome::Complete);
         }
-        return Err(Error::Server(
-            "server rejected the resume range (HTTP 416)".into(),
+        if ctx.resumable && range_start == 0 {
+            return Ok(TransferOutcome::FallbackSingleStream);
+        }
+        return Err(AttemptFailure::server(
+            "server rejected the resume range (HTTP 416)",
+            None,
         ));
     }
 
     if !status.is_success() {
-        return Err(Error::Server(format!(
-            "server responded with HTTP {}",
-            status.as_u16()
-        )));
+        let retry_after = header_string(response.headers(), RETRY_AFTER)
+            .as_deref()
+            .and_then(parse_retry_after);
+        return Err(AttemptFailure::server(
+            format!("server responded with HTTP {}", status.as_u16()),
+            retry_after,
+        ));
     }
 
     if range_start == 0 && written == 0 {
@@ -434,27 +725,26 @@ async fn transfer_once(
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
         {
-            let ct_lower = ct.to_ascii_lowercase();
-            if ct_lower.starts_with("text/html") || ct_lower.starts_with("application/xhtml+xml") {
-                let file_str = ctx.temp_path.to_string_lossy();
-                // Temp files end in `.nextdm` (and older builds used `.part`),
-                // so strip both before checking the intended extension.
-                let clean_name = file_str
-                    .trim_end_matches(".nextdm")
-                    .trim_end_matches(".part");
-                if is_media_filename(clean_name) {
-                    return Err(Error::Server(
-                        "remote server returned an HTML webpage (text/html) instead of media content. For streaming or embedded video, please use the NextDM Video Extractor.".into(),
-                    ));
-                }
+            let file_str = ctx.temp_path.to_string_lossy();
+            // Temp files end in `.nextdm` (and older builds used `.part`),
+            // so strip both before checking the intended extension.
+            let clean_name = file_str
+                .trim_end_matches(".nextdm")
+                .trim_end_matches(".part");
+            if let Some(error) = html_response_error(ct, clean_name) {
+                return Err(error.into());
             }
         }
     }
 
     if ctx.resumable {
+        if status == StatusCode::OK {
+            return Ok(TransferOutcome::FallbackSingleStream);
+        }
         if status != StatusCode::PARTIAL_CONTENT {
-            return Err(Error::Server(
-                "server did not honor the range request".into(),
+            return Err(AttemptFailure::server(
+                "server did not honor the range request",
+                None,
             ));
         }
         if let Some(value) = response
@@ -465,9 +755,10 @@ async fn transfer_once(
         {
             if let Some(response_start) = value.0 {
                 if response_start != range_start {
-                    return Err(Error::Server(format!(
-                        "server resumed at byte {response_start}, expected {range_start}"
-                    )));
+                    return Err(AttemptFailure::server(
+                        format!("server resumed at byte {response_start}, expected {range_start}"),
+                        None,
+                    ));
                 }
             }
         }
@@ -489,38 +780,58 @@ async fn transfer_once(
     while let Some(chunk) = stream.next().await {
         if ctx.cancel.load(Ordering::Relaxed) {
             file.flush().await?;
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
         if ctx.pause.load(Ordering::Relaxed) {
             file.flush().await?;
-            return Err(Error::Paused);
+            return Err(Error::Paused.into());
         }
 
         let chunk = chunk?;
         if chunk.is_empty() {
             continue;
         }
-        ctx.limiter.acquire(chunk.len() as u64).await;
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
-        ctx.downloaded
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            let allowed = ctx
+                .limiter
+                .acquire_up_to(
+                    (chunk.len() - offset) as u64,
+                    Some(ctx.pause),
+                    Some(ctx.cancel),
+                )
+                .await? as usize;
+            if ctx.cancel.load(Ordering::Relaxed) {
+                file.flush().await?;
+                return Err(Error::Cancelled.into());
+            }
+            if ctx.pause.load(Ordering::Relaxed) {
+                file.flush().await?;
+                return Err(Error::Paused.into());
+            }
 
-        let mut segments = ctx.segments.lock();
-        segments[index].written = written;
+            file.write_all(&chunk[offset..offset + allowed]).await?;
+            offset += allowed;
+            written += allowed as u64;
+            ctx.downloaded.fetch_add(allowed as u64, Ordering::Relaxed);
+
+            let mut segments = ctx.segments.lock();
+            segments[index].written = written;
+        }
     }
 
     file.flush().await?;
 
     if let Some(expected) = expected {
         if written < expected {
-            return Err(Error::Server(format!(
-                "connection closed early ({written} of {expected} bytes)"
-            )));
+            return Err(AttemptFailure::server(
+                format!("connection closed early ({written} of {expected} bytes)"),
+                None,
+            ));
         }
     }
 
-    Ok(())
+    Ok(TransferOutcome::Complete)
 }
 
 /// Derive a file name from a URL when the server provides no hint.
@@ -561,26 +872,95 @@ pub fn suggested_name(
     name
 }
 
+fn split_disposition_params(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in value.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ';' {
+            parts.push(&value[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+fn unquote_disposition_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn decode_ext_value(raw: &str) -> String {
+    let mut iter = raw.splitn(3, '\'');
+    let encoded = match (iter.next(), iter.next(), iter.next()) {
+        (Some(charset), Some(_lang), Some(rest))
+            if charset.eq_ignore_ascii_case("utf-8")
+                || charset.eq_ignore_ascii_case("utf8")
+                || charset.eq_ignore_ascii_case("iso-8859-1")
+                || charset.eq_ignore_ascii_case("us-ascii")
+                || charset.is_empty() =>
+        {
+            if charset.eq_ignore_ascii_case("iso-8859-1") {
+                let bytes = percent_decode_str(rest).collect::<Vec<u8>>();
+                return bytes.into_iter().map(char::from).collect();
+            }
+            rest
+        }
+        _ => raw,
+    };
+    // percent_decode_str performs standard %XX decoding without converting literal '+' to space.
+    percent_decode_str(encoded).decode_utf8_lossy().to_string()
+}
+
 fn file_name_from_disposition(value: &str) -> Option<String> {
     let mut plain = None;
-    for part in value.split(';') {
+    let mut extended = None;
+    for part in split_disposition_params(value) {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim().trim_matches('"');
-        if key == "filename*" {
-            let value = value
-                .strip_prefix("UTF-8''")
-                .or_else(|| value.strip_prefix("utf-8''"))
-                .unwrap_or(value);
-            return Some(percent_decode_str(value).decode_utf8_lossy().to_string());
-        }
-        if key == "filename" {
-            plain = Some(value.to_string());
+        let key = key.trim();
+        let value = unquote_disposition_value(value);
+        if key.eq_ignore_ascii_case("filename*") {
+            let decoded = decode_ext_value(&value);
+            if !decoded.trim().is_empty() {
+                extended = Some(decoded);
+            }
+        } else if key.eq_ignore_ascii_case("filename") && !value.trim().is_empty() {
+            plain = Some(value);
         }
     }
-    plain
+    extended.or(plain)
 }
 
 pub fn sanitize_file_name(name: &str) -> String {
@@ -608,24 +988,103 @@ pub fn sanitize_file_name(name: &str) -> String {
     cleaned
 }
 
+fn lowercase_extension(name: &str) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+}
+
 pub fn is_media_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".mp4")
-        || lower.ends_with(".mkv")
-        || lower.ends_with(".webm")
-        || lower.ends_with(".avi")
-        || lower.ends_with(".mov")
-        || lower.ends_with(".flv")
-        || lower.ends_with(".wmv")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".m4v")
-        || lower.ends_with(".mp3")
-        || lower.ends_with(".m4a")
-        || lower.ends_with(".aac")
-        || lower.ends_with(".wav")
-        || lower.ends_with(".flac")
-        || lower.ends_with(".ogg")
-        || lower.ends_with(".opus")
+    matches!(
+        lowercase_extension(name).as_deref(),
+        Some(
+            "mp4"
+                | "mkv"
+                | "webm"
+                | "avi"
+                | "mov"
+                | "flv"
+                | "wmv"
+                | "ts"
+                | "m4v"
+                | "m4s"
+                | "m3u8"
+                | "mpd"
+                | "3gp"
+                | "mpeg"
+                | "mpg"
+                | "mp3"
+                | "m4a"
+                | "aac"
+                | "wav"
+                | "flac"
+                | "ogg"
+                | "opus"
+        )
+    )
+}
+
+pub fn is_non_html_download_filename(name: &str) -> bool {
+    is_media_filename(name)
+        || matches!(
+            lowercase_extension(name).as_deref(),
+            Some(
+                "zip"
+                    | "rar"
+                    | "7z"
+                    | "tar"
+                    | "gz"
+                    | "bz2"
+                    | "xz"
+                    | "zst"
+                    | "iso"
+                    | "deb"
+                    | "rpm"
+                    | "appimage"
+                    | "exe"
+                    | "msi"
+                    | "dmg"
+                    | "pkg"
+                    | "apk"
+                    | "pdf"
+            )
+        )
+}
+
+pub fn is_html_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(mime.as_str(), "text/html" | "application/xhtml+xml")
+}
+
+pub(crate) fn html_response_error(content_type: &str, file_name: &str) -> Option<Error> {
+    if !is_html_content_type(content_type) || !is_non_html_download_filename(file_name) {
+        return None;
+    }
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    if is_media_filename(file_name) {
+        Some(Error::Server(format!(
+            "remote server returned an HTML webpage ({mime}) instead of media content. For streaming or embedded video, please use the NextDM Video Extractor."
+        )))
+    } else {
+        let display_name = Path::new(file_name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(file_name);
+        Some(Error::Server(format!(
+            "remote server returned an HTML webpage ({mime}) instead of the requested file ({display_name}). Check authentication or open the download link in your browser."
+        )))
+    }
 }
 
 fn extension_for_mime(content_type: &str) -> Option<&'static str> {
@@ -725,6 +1184,7 @@ pub fn temp_path_for(final_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn parses_content_range() {
@@ -775,10 +1235,257 @@ mod tests {
     }
 
     #[test]
+    fn reads_quoted_and_rfc5987_disposition() {
+        assert_eq!(
+            file_name_from_disposition("attachment; filename=\"a;b.pdf\"; size=12"),
+            Some("a;b.pdf".into())
+        );
+        assert_eq!(
+            file_name_from_disposition("attachment; filename=\"a\\\"b.pdf\""),
+            Some("a\"b.pdf".into())
+        );
+        assert_eq!(
+            file_name_from_disposition("attachment; filename*=utf-8''file%20name.zip"),
+            Some("file name.zip".into())
+        );
+        assert_eq!(
+            file_name_from_disposition("attachment; FILENAME*=UTF-8'en'file.pdf"),
+            Some("file.pdf".into())
+        );
+        assert_eq!(
+            file_name_from_disposition("attachment; filename*=UTF-8'en'a+b%20c.pdf"),
+            Some("a+b c.pdf".into())
+        );
+        assert_eq!(
+            file_name_from_disposition(
+                "attachment; filename*=utf-8''real.pdf; filename=\"fallback.pdf\""
+            ),
+            Some("real.pdf".into())
+        );
+        assert_eq!(
+            file_name_from_disposition("attachment; filename*=utf-8''; filename=\"fallback.pdf\""),
+            Some("fallback.pdf".into())
+        );
+        assert_eq!(
+            file_name_from_disposition("attachment; filename*=ISO-8859-1''caf%E9.pdf"),
+            Some("café.pdf".into())
+        );
+    }
+
+    #[test]
+    fn sanitizes_and_deduplicates_headers() {
+        let input = BTreeMap::from([
+            ("Host".to_string(), "evil.example".to_string()),
+            ("Connection".to_string(), "keep-alive".to_string()),
+            ("Keep-Alive".to_string(), "timeout=5".to_string()),
+            ("Expect".to_string(), "100-continue".to_string()),
+            ("TE".to_string(), "trailers".to_string()),
+            ("Trailer".to_string(), "Expires".to_string()),
+            ("Upgrade".to_string(), "h2c".to_string()),
+            ("Range".to_string(), "bytes=0-10".to_string()),
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Content-Length".to_string(), "42".to_string()),
+            ("Content-Encoding".to_string(), "gzip".to_string()),
+            ("Accept-Encoding".to_string(), "br".to_string()),
+            ("If-Range".to_string(), "\"abc\"".to_string()),
+            (
+                "if-modified-since".to_string(),
+                "Wed, 21 Oct 2015".to_string(),
+            ),
+            ("IF-NONE-MATCH".to_string(), "\"def\"".to_string()),
+            ("Proxy-Authorization".to_string(), "Basic xxx".to_string()),
+            ("proxy-connection".to_string(), "keep-alive".to_string()),
+            (
+                "Referer".to_string(),
+                "https://example.com/page".to_string(),
+            ),
+            ("User-Agent".to_string(), "CustomUA/1.0".to_string()),
+            ("Cookie".to_string(), "a=1".to_string()),
+            ("Authorization".to_string(), "Bearer tok".to_string()),
+            ("Accept-Language".to_string(), "en-US".to_string()),
+            ("X-Token".to_string(), "old".to_string()),
+            ("x-token".to_string(), "new".to_string()),
+        ]);
+
+        let sanitized = sanitize_headers(&input);
+        assert_eq!(sanitized.len(), 6);
+        assert_eq!(
+            sanitized.get("referer").map(String::as_str),
+            Some("https://example.com/page")
+        );
+        assert!(!sanitized.contains_key("origin"));
+        assert_eq!(
+            sanitized.get("user-agent").map(String::as_str),
+            Some("CustomUA/1.0")
+        );
+        assert_eq!(sanitized.get("cookie").map(String::as_str), Some("a=1"));
+        assert_eq!(
+            sanitized.get("authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+        assert_eq!(
+            sanitized.get("accept-language").map(String::as_str),
+            Some("en-US")
+        );
+        assert_eq!(sanitized.get("x-token").map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn html_guard_covers_media_and_binary_extensions() {
+        assert!(is_html_content_type("text/html; charset=utf-8"));
+        assert!(is_html_content_type("APPLICATION/XHTML+XML"));
+        assert!(!is_html_content_type("application/octet-stream"));
+        assert!(!is_html_content_type("text/html-custom"));
+
+        for name in [
+            "archive.zip",
+            "part.rar",
+            "pack.7z",
+            "backup.tar",
+            "bundle.gz",
+            "data.bz2",
+            "data.xz",
+            "data.zst",
+            "disk.iso",
+            "pkg.deb",
+            "pkg.rpm",
+            "tool.AppImage",
+            "setup.exe",
+            "setup.msi",
+            "disk.dmg",
+            "inst.pkg",
+            "app.apk",
+            "doc.pdf",
+            "song.mp3",
+            "song.m4a",
+            "song.flac",
+            "song.wav",
+            "song.ogg",
+            "song.opus",
+            "song.aac",
+            "clip.mp4",
+            "clip.mkv",
+            "clip.webm",
+            "clip.mov",
+            "clip.avi",
+            "clip.flv",
+            "seg.m4s",
+            "list.m3u8",
+            "manifest.mpd",
+            "old.3gp",
+            "old.mpeg",
+            "old.mpg",
+        ] {
+            assert!(
+                is_non_html_download_filename(name),
+                "expected guard for {name}"
+            );
+            let err = html_response_error("text/html; charset=utf-8", name)
+                .expect("expected HTML guard error");
+            assert!(err.to_string().contains("HTML webpage"));
+        }
+
+        assert!(html_response_error("application/xhtml+xml", "archive.zip").is_some());
+        assert!(html_response_error("text/html", "index.html").is_none());
+        assert!(html_response_error("text/html", "notes.txt").is_none());
+        assert!(html_response_error("application/zip", "archive.zip").is_none());
+    }
+
+    #[test]
+    fn retry_policy_and_probe_status_rules() {
+        for status in [408, 429, 500, 502, 503] {
+            assert!(
+                !error_is_fatal(&Error::Server(format!(
+                    "server responded with HTTP {status}"
+                ))),
+                "expected HTTP {status} to be retryable"
+            );
+        }
+        for status in [400, 401, 403, 404, 405] {
+            assert!(
+                error_is_fatal(&Error::Server(format!(
+                    "server responded with HTTP {status}"
+                ))),
+                "expected HTTP {status} to be fatal"
+            );
+        }
+        assert!(error_is_fatal(&Error::Server(
+            "remote server returned an HTML webpage (text/html) instead of media content.".into()
+        )));
+
+        for status in [400, 403, 405, 406, 416, 429, 500, 501, 502, 503] {
+            assert!(
+                should_retry_plain_probe(&format!("server responded with HTTP {status}")),
+                "expected plain probe retry for HTTP {status}"
+            );
+        }
+        assert!(!should_retry_plain_probe("server responded with HTTP 404"));
+        assert!(!should_retry_plain_probe("server responded with HTTP 401"));
+
+        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after("120"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+
+        assert_eq!(
+            parse_content_range("Bytes 0-1023/4096"),
+            Some((Some(0), Some(1023), Some(4096)))
+        );
+        assert_eq!(parse_content_range("bytesfoo 0-0/1"), None);
+    }
+
+    #[test]
     fn classifies_extensions() {
         assert_eq!(classify("movie.MP4"), "video");
         assert_eq!(classify("song.mp3"), "music");
         assert_eq!(classify("archive.7z"), "compressed");
         assert_eq!(classify("unknown.bin"), "other");
+    }
+
+    #[tokio::test]
+    async fn limiter_accepts_a_chunk_larger_than_its_rate() {
+        let limiter = SpeedLimiter::new(Some(8_000));
+        let pause = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            limiter.acquire_all_with_control(16_000, &pause, &cancel),
+        )
+        .await
+        .expect("oversized acquisition waited forever")
+        .expect("acquisition should complete");
+    }
+
+    #[tokio::test]
+    async fn limiter_wait_is_interruptible_by_pause_and_cancel() {
+        for cancel_download in [false, true] {
+            let limiter = Arc::new(SpeedLimiter::new(Some(1_024)));
+            let pause = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let task_limiter = limiter.clone();
+            let task_pause = pause.clone();
+            let task_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                task_limiter
+                    .acquire_all_with_control(1_000_000, &task_pause, &task_cancel)
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if cancel_download {
+                cancel.store(true, Ordering::Relaxed);
+            } else {
+                pause.store(true, Ordering::Relaxed);
+            }
+
+            let result = tokio::time::timeout(Duration::from_millis(250), task)
+                .await
+                .expect("limiter ignored a control change")
+                .expect("limiter task panicked");
+            match (cancel_download, result) {
+                (true, Err(Error::Cancelled)) | (false, Err(Error::Paused)) => {}
+                (_, unexpected) => panic!("unexpected limiter result: {unexpected:?}"),
+            }
+        }
     }
 }

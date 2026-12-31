@@ -7,6 +7,26 @@ use serde::{Deserialize, Serialize};
 /// Maximum message size accepted by Chromium and Firefox native messaging.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieEntry {
+    pub domain: String,
+    #[serde(default = "default_cookie_path")]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default, alias = "http_only")]
+    pub http_only: bool,
+    #[serde(default, alias = "expiration_date")]
+    pub expiration_date: Option<f64>,
+    pub name: String,
+    pub value: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum HostRequest {
@@ -20,6 +40,16 @@ pub enum HostRequest {
         #[serde(default)]
         cookies: Option<String>,
         #[serde(default)]
+        cookie_entries: Vec<CookieEntry>,
+        #[serde(default)]
+        page_url: Option<String>,
+        #[serde(default)]
+        source_url: Option<String>,
+        #[serde(default)]
+        playlist_body: Option<String>,
+        #[serde(default)]
+        media_audio_url: Option<String>,
+        #[serde(default)]
         user_agent: Option<String>,
         #[serde(default)]
         headers: std::collections::BTreeMap<String, String>,
@@ -32,6 +62,12 @@ pub enum HostRequest {
         referrer: Option<String>,
         #[serde(default)]
         cookies: Option<String>,
+        #[serde(default)]
+        user_agent: Option<String>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        cookie_entries: Vec<CookieEntry>,
     },
     ShowWindow,
     GetVersion,
@@ -53,6 +89,26 @@ enum HostRequestWire {
         #[serde(default)]
         cookies: Option<String>,
         #[serde(default)]
+        cookie_entries: Vec<CookieEntry>,
+        #[serde(default, rename = "cookieEntries")]
+        cookie_entries_camel: Vec<CookieEntry>,
+        #[serde(default)]
+        page_url: Option<String>,
+        #[serde(default, rename = "pageUrl")]
+        page_url_camel: Option<String>,
+        #[serde(default)]
+        source_url: Option<String>,
+        #[serde(default, rename = "sourceUrl")]
+        source_url_camel: Option<String>,
+        #[serde(default)]
+        playlist_body: Option<String>,
+        #[serde(default, rename = "playlistBody")]
+        playlist_body_camel: Option<String>,
+        #[serde(default)]
+        media_audio_url: Option<String>,
+        #[serde(default, rename = "mediaAudioUrl")]
+        media_audio_url_camel: Option<String>,
+        #[serde(default)]
         user_agent: Option<String>,
         #[serde(default, rename = "userAgent")]
         user_agent_camel: Option<String>,
@@ -69,10 +125,30 @@ enum HostRequestWire {
         referrer: Option<String>,
         #[serde(default)]
         cookies: Option<String>,
+        #[serde(default)]
+        user_agent: Option<String>,
+        #[serde(default, rename = "userAgent")]
+        user_agent_camel: Option<String>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        cookie_entries: Vec<CookieEntry>,
+        #[serde(default, rename = "cookieEntries")]
+        cookie_entries_camel: Vec<CookieEntry>,
     },
     ShowWindow,
     GetVersion,
     GetConfig,
+}
+
+fn non_empty_string(primary: Option<String>, fallback: Option<String>) -> Option<String> {
+    primary
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| fallback.filter(|value| !value.trim().is_empty()))
+}
+
+fn choose_cookie_entries(camel: Vec<CookieEntry>, snake: Vec<CookieEntry>) -> Vec<CookieEntry> {
+    if !camel.is_empty() { camel } else { snake }
 }
 
 impl<'de> Deserialize<'de> for HostRequest {
@@ -90,10 +166,18 @@ impl<'de> Deserialize<'de> for HostRequest {
                 url,
                 referrer,
                 cookies,
+                user_agent,
+                user_agent_camel,
+                headers,
+                cookie_entries,
+                cookie_entries_camel,
             } => HostRequest::ProbeMedia {
                 url,
                 referrer,
                 cookies,
+                user_agent: non_empty_string(user_agent, user_agent_camel),
+                headers,
+                cookie_entries: choose_cookie_entries(cookie_entries_camel, cookie_entries),
             },
             HostRequestWire::AddDownload {
                 url,
@@ -101,6 +185,16 @@ impl<'de> Deserialize<'de> for HostRequest {
                 file_name_camel,
                 referrer,
                 cookies,
+                cookie_entries,
+                cookie_entries_camel,
+                page_url,
+                page_url_camel,
+                source_url,
+                source_url_camel,
+                playlist_body,
+                playlist_body_camel,
+                media_audio_url,
+                media_audio_url_camel,
                 user_agent,
                 user_agent_camel,
                 headers,
@@ -113,9 +207,12 @@ impl<'de> Deserialize<'de> for HostRequest {
                     .or_else(|| file_name_camel.filter(|value| !value.is_empty())),
                 referrer,
                 cookies,
-                user_agent: user_agent
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| user_agent_camel.filter(|value| !value.is_empty())),
+                cookie_entries: choose_cookie_entries(cookie_entries_camel, cookie_entries),
+                page_url: non_empty_string(page_url, page_url_camel),
+                source_url: non_empty_string(source_url, source_url_camel),
+                playlist_body: non_empty_string(playlist_body, playlist_body_camel),
+                media_audio_url: non_empty_string(media_audio_url, media_audio_url_camel),
+                user_agent: non_empty_string(user_agent, user_agent_camel),
                 headers,
                 is_media: is_media_camel.unwrap_or(false) || is_media.unwrap_or(false),
             },
@@ -277,6 +374,94 @@ mod tests {
 
         let request: HostRequest = serde_json::from_str(r#"{"type":"getVersion"}"#).unwrap();
         assert!(matches!(request, HostRequest::GetVersion));
+    }
+
+    #[test]
+    fn parses_media_fields_in_camel_and_snake_case() {
+        let camel: HostRequest = serde_json::from_str(
+            r##"{
+                "type":"addDownload",
+                "url":"https://cdn.example.com/master.m3u8",
+                "isMedia":true,
+                "pageUrl":"https://www.bilibili.com/video/BV1test",
+                "sourceUrl":"https://upos.bilivideo.com/chunk.m4s",
+                "playlistBody":"#EXTM3U\n#EXT-X-ENDLIST",
+                "mediaAudioUrl":"https://upos.bilivideo.com/audio.m4s",
+                "cookieEntries":[{"domain":".bilibili.com","secure":true,"httpOnly":true,"expirationDate":1893456000.0,"name":"SESSDATA","value":"abc"}]
+            }"##,
+        )
+        .unwrap();
+        match &camel {
+            HostRequest::AddDownload {
+                cookie_entries,
+                page_url,
+                source_url,
+                playlist_body,
+                media_audio_url,
+                is_media,
+                ..
+            } => {
+                assert!(*is_media);
+                assert_eq!(
+                    page_url.as_deref(),
+                    Some("https://www.bilibili.com/video/BV1test")
+                );
+                assert_eq!(
+                    source_url.as_deref(),
+                    Some("https://upos.bilivideo.com/chunk.m4s")
+                );
+                assert_eq!(playlist_body.as_deref(), Some("#EXTM3U\n#EXT-X-ENDLIST"));
+                assert_eq!(
+                    media_audio_url.as_deref(),
+                    Some("https://upos.bilivideo.com/audio.m4s")
+                );
+                assert_eq!(cookie_entries.len(), 1);
+                assert_eq!(cookie_entries[0].path, "/");
+                assert!(cookie_entries[0].http_only);
+                assert!(cookie_entries[0].secure);
+                assert_eq!(cookie_entries[0].expiration_date, Some(1893456000.0));
+            }
+            _ => panic!("expected AddDownload"),
+        }
+
+        let snake: HostRequest = serde_json::from_str(
+            r#"{
+                "type":"probeMedia",
+                "url":"https://www.bilibili.com/bangumi/play/ep1",
+                "user_agent":"CustomAgent/1.0",
+                "headers":{"Origin":"https://www.bilibili.com"},
+                "cookie_entries":[{"domain":".bilibili.com","http_only":true,"expiration_date":null,"name":"bili_jct","value":"xyz"}]
+            }"#,
+        )
+        .unwrap();
+        match snake {
+            HostRequest::ProbeMedia {
+                url,
+                user_agent,
+                headers,
+                cookie_entries,
+                ..
+            } => {
+                assert_eq!(url, "https://www.bilibili.com/bangumi/play/ep1");
+                assert_eq!(user_agent.as_deref(), Some("CustomAgent/1.0"));
+                assert_eq!(
+                    headers.get("Origin").map(String::as_str),
+                    Some("https://www.bilibili.com")
+                );
+                assert_eq!(cookie_entries.len(), 1);
+                assert_eq!(cookie_entries[0].path, "/");
+                assert!(cookie_entries[0].http_only);
+                assert_eq!(cookie_entries[0].expiration_date, None);
+            }
+            _ => panic!("expected ProbeMedia"),
+        }
+
+        let round_trip = serde_json::to_string(&camel).unwrap();
+        let reparsed: HostRequest = serde_json::from_str(&round_trip).unwrap();
+        assert!(matches!(
+            reparsed,
+            HostRequest::AddDownload { is_media: true, .. }
+        ));
     }
 
     #[test]

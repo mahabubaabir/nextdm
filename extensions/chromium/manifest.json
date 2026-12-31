@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "NextDM Integration",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Hand downloads from your browser to NextDM.",
-  "minimum_chrome_version": "109",
+  "minimum_chrome_version": "111",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzuN2Rl7lW/DyVeZzAzCy2pcAfKa4/lm5+x9xfOYalMenlvuy08LfsMiUet4iznMZudiYFHHJ7sLqyo+89mrd4xxQVVL3hQqH79A1Q4qY0RPmzStYnWL1k8u1lobB6gg7ibFqT+VTGZdzUB2MrI1c2s2/FjI4pg4FWocV3TDAxwyvTwkY233tiVioDt+4ycbwTcsFn0LMllMR5yafgpPx9yxA/TBq3v7Rhwcm6McvRaIIayYaH2dlWqEKnGAezasMNQlmGQbIhrcIfZNl1/tRWN87gZihY/3eHhNtpvir8h45WYoUP0Z+vlZNrcGiw0Bh82hvtzfotjVWFfj599ALRQIDAQAB",
   "permissions": [
     "downloads",
@@ -12,15 +12,30 @@
     "storage",
     "contextMenus",
     "tabs",
-    "webRequest"
+    "webRequest",
+    "alarms"
   ],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
+      "js": ["hls-hook.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["hls-relay.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"],
       "css": ["content.css"],
-      "run_at": "document_end"
+      "run_at": "document_end",
+      "all_frames": true
     }
   ],
   "background": {

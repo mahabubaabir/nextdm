@@ -212,7 +212,7 @@ pub fn install(
         }
 
         messages.push(format!(
-            "Registered native host for {installed} Chromium browser(s) (Chrome, Brave, Edge, Vivaldi)."
+            "Registered native host for {installed} Chromium browser(s) (Chrome, Brave, Edge, Vivaldi, Opera)."
         ));
     }
 
@@ -358,12 +358,17 @@ fn chromium_host_dirs(home: &Path) -> Vec<PathBuf> {
             config.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
             config.join("microsoft-edge/NativeMessagingHosts"),
             config.join("vivaldi/NativeMessagingHosts"),
+            config.join("opera/NativeMessagingHosts"),
         ];
 
         candidates
             .into_iter()
             .filter(|dir| {
-                let browser_root = dir.parent().and_then(Path::parent);
+                let browser_root = if dir.ends_with("opera/NativeMessagingHosts") {
+                    dir.parent()
+                } else {
+                    dir.parent().and_then(Path::parent)
+                };
                 let eager = dir.to_string_lossy().contains("/chromium/")
                     || dir.to_string_lossy().contains("/google-chrome/");
                 eager || browser_root.map(Path::exists).unwrap_or(false)

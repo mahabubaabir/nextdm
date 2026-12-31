@@ -58,10 +58,12 @@ fn handle(request: HostRequest) -> HostResponse {
         HostRequest::ProbeMedia { .. } => Duration::from_secs(300),
     };
 
+    const PING_TIMEOUT: Duration = Duration::from_millis(1500);
+
     // Probe first with a short timeout: connecting to a live socket is instant,
     // while a stale socket fails immediately. The actual request can take much
     // longer because adding a download performs a network probe.
-    if ipc::request(&HostRequest::Ping, Duration::from_millis(700)).is_ok() {
+    if ipc::request(&HostRequest::Ping, PING_TIMEOUT).is_ok() {
         return match ipc::request(&request, response_timeout) {
             Ok(response) => response,
             Err(error) => HostResponse::error(format!("NextDM did not answer: {error}")),
@@ -81,7 +83,7 @@ fn handle(request: HostRequest) -> HostResponse {
 
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if ipc::request(&HostRequest::Ping, Duration::from_millis(700)).is_ok() {
+        if ipc::request(&HostRequest::Ping, PING_TIMEOUT).is_ok() {
             return match ipc::request(&request, response_timeout) {
                 Ok(response) => response,
                 Err(error) => HostResponse::error(format!("NextDM did not answer: {error}")),

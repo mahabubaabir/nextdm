@@ -27,6 +27,26 @@
       <button id="grant-access" class="primary">Enable Site Access</button>
     </div>
 
+    <section id="media-section" class="media-section">
+      <div class="media-header">
+        <h2>Media on this page</h2>
+        <button id="refresh-media" class="icon-btn" type="button" title="Refresh detected media">
+          Refresh
+        </button>
+      </div>
+
+      <button id="download-page-btn" class="page-download-btn hidden" type="button">
+        <span class="page-download-title">Download Video from Page</span>
+        <span id="page-download-platform" class="page-download-meta"></span>
+      </button>
+
+      <div id="media-list" class="media-list"></div>
+      <p id="media-empty" class="media-empty">
+        No media detected yet. Play a video or audio stream to capture it.
+      </p>
+      <p id="media-error" class="media-error hidden"></p>
+    </section>
+
     <p class="hint">
       Direct links are sent to NextDM with your cookies and referrer. If NextDM cannot be reached,
       the browser keeps the download.
