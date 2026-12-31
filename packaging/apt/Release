@@ -2,17 +2,17 @@ Origin: NextDM
 Label: NextDM Repository
 Suite: stable
 Codename: stable
-Version: 0.2.5-1
+Version: 0.2.6-1
 Architectures: amd64
 Components: main
 Description: NextDM Official APT Repository for Linux Mint & Ubuntu
-Date: Wed, 25 Nov 2026 07:41:45 UTC
+Date: Thu, 31 Dec 2026 05:04:08 UTC
 MD5Sum:
- 89a5c86eb8a3219fc5c976ebf10edc64 697 main/binary-amd64/Packages
- f27b52545525ab4ea8d1ef66e7331537 445 main/binary-amd64/Packages.gz
+ b72258fb73d6851aa9687ee04c1d0d1d 697 main/binary-amd64/Packages
+ 7e10c4b88540509a964dabf876369869 445 main/binary-amd64/Packages.gz
 SHA1:
- bc4563c72f4aa8b0cd9a48f2d00ad6f3bff52fd8 697 main/binary-amd64/Packages
- 9d4188f2d98eec4ffa78b23049b8eb07ebd9fae5 445 main/binary-amd64/Packages.gz
+ d01c1a820cbe4031d0fd60883f57678298af3fb9 697 main/binary-amd64/Packages
+ 10284ff77136a4f499fdd3dda0da6751d4e695ea 445 main/binary-amd64/Packages.gz
 SHA256:
- e311e8803768ac63faa5c821692f9b234a17198bcffc2fdef054f1987f64dd7b 697 main/binary-amd64/Packages
- dff690554665368a269888096aff7f8fdbce7759566ab610855ff08d24f3ab97 445 main/binary-amd64/Packages.gz
+ 1b7a551e61c531c49679fe518202ca3f28c4e6a41c17855b6bd4f1c72612dceb 697 main/binary-amd64/Packages
+ 0d31bb2f8682aff68f3ac8b930c0b73a2bcee8cf5f7c2722eb0a706c98ff9691 445 main/binary-amd64/Packages.gz
